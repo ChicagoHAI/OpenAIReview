@@ -1,0 +1,162 @@
+name: Benchmark
+
+# A maintainer comments on a pull request:
+#   /benchmark         the paper's frontier-model rows with text: 34 rows, 452 errors
+#   /benchmark smoke   16 rows, 222 errors
+# There is no full-dataset option here (too expensive); run pr_eval.py locally for that.
+# The rows are reviewed with the base branch and with the PR merged into it,
+# with every reviewer model in pr_eval.yaml, then a paired recall comparison
+# per model is posted on the PR.
+#
+# The PR's code runs with the API key, so read the diff before commenting.
+# The workflow file and the scoring code come from the base branch, so a PR
+# cannot change how it is triggered or graded.
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: benchmark-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: >-
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/benchmark') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    environment: benchmark
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Parse command
+        id: cmd
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          arg=$(printf '%s\n' "$BODY" | head -n1 | awk '{print $2}')
+          case "${arg:-small}" in
+            small) subset=small ;;
+            smoke) subset=smoke ;;
+            *) gh pr comment "$PR" -R "$REPO" --body "Unknown option. Use \`/benchmark\` (34 rows) or \`/benchmark smoke\` (16 rows)."
+               echo "COMMENTED=1" >> "$GITHUB_ENV"
+               exit 1 ;;
+          esac
+          echo "subset=$subset" >> "$GITHUB_OUTPUT"
+          gh api "repos/$REPO/issues/comments/${{ github.event.comment.id }}/reactions" -f content=eyes >/dev/null
+
+      - name: Resolve pull request
+        id: pr
+        run: |
+          # GitHub computes mergeability lazily; poll until it is known.
+          for _ in 1 2 3 4 5 6; do
+            info=$(gh api "repos/$REPO/pulls/$PR")
+            mergeable=$(jq -r .mergeable <<<"$info")
+            [ "$mergeable" != "null" ] && break
+            sleep 5
+          done
+          if [ "$mergeable" != "true" ]; then
+            gh pr comment "$PR" -R "$REPO" --body "Benchmark not run: this PR has merge conflicts with \`$(jq -r .base.ref <<<"$info")\`. Resolve them and comment \`/benchmark\` again."
+            echo "COMMENTED=1" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          echo "base_ref=$(jq -r .base.ref <<<"$info")" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(jq -r .head.sha <<<"$info")" >> "$GITHUB_OUTPUT"
+
+      - name: Check out base branch (harness and baseline code)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.pr.outputs.base_ref }}
+          path: base
+          persist-credentials: false
+
+      - name: Check out the PR merged into base
+        uses: actions/checkout@v6
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/merge
+          path: head
+          persist-credentials: false
+
+      - name: Record commits
+        id: sha
+        run: |
+          echo "base=$(git -C base rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "merged_head=$(git -C head rev-parse HEAD^2)" >> "$GITHUB_OUTPUT"
+
+      - name: Make sure the merge ref is current
+        env:
+          APPROVED_SHA: ${{ steps.pr.outputs.head_sha }}
+          TESTED_SHA: ${{ steps.sha.outputs.merged_head }}
+        run: |
+          if [ "$APPROVED_SHA" != "$TESTED_SHA" ]; then
+            gh pr comment "$PR" -R "$REPO" --body "Benchmark not run: GitHub's merge ref for this PR was out of date (or the PR changed while the job started). Comment \`/benchmark\` again."
+            echo "COMMENTED=1" >> "$GITHUB_ENV"
+            exit 1
+          fi
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          uv venv .venv
+          # The PR's dependencies, plus what the harness needs. The base run
+          # puts base/src first on PYTHONPATH, so it still tests base code.
+          uv pip install -p .venv -e ./head datasets rapidfuzz pyyaml
+
+      - name: Restore baseline results
+        uses: actions/cache@v4
+        with:
+          path: runs/base
+          key: pr-eval-${{ steps.cmd.outputs.subset }}-${{ steps.sha.outputs.base }}
+
+      - name: Review with base code
+        # Rows already in the restored cache are skipped; failed rows retry.
+        continue-on-error: true
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: >
+          .venv/bin/python base/benchmarks/perturbation/pr_eval.py run
+          --subset ${{ steps.cmd.outputs.subset }} --code-dir base --out runs/base --parallel 8
+
+      - name: Review with PR code
+        continue-on-error: true
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: >
+          .venv/bin/python base/benchmarks/perturbation/pr_eval.py run
+          --subset ${{ steps.cmd.outputs.subset }} --code-dir head --out runs/head --parallel 8
+
+      - name: Compare and comment
+        run: |
+          .venv/bin/python base/benchmarks/perturbation/pr_eval.py compare runs/base runs/head --markdown report.md
+          printf '\n[Run log and raw results](%s) · tested `%s`\n' "$RUN_URL" "${{ steps.sha.outputs.merged_head }}" >> report.md
+          gh pr comment "$PR" -R "$REPO" --body-file report.md
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            runs/*/*/run.json
+            runs/*/*/rows/*/result.json
+            runs/*/*/rows/*/review.log
+            runs/*/*/rows/*/review/*.json
+          if-no-files-found: ignore
+
+      - name: Report failure
+        if: failure() && env.COMMENTED != '1'
+        run: gh pr comment "$PR" -R "$REPO" --body "Benchmark failed. See the [run log]($RUN_URL)."

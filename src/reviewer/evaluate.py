@@ -12,7 +12,11 @@ COST_PER_1M = {
     "anthropic/claude-fable-5.2": {"prompt": 8.0, "completion": 40.0},
     "anthropic/claude-opus-5.5": {"prompt": 4.0, "completion": 20.0},
     "openai/gpt-6.2-astra": {"prompt": 8.0, "completion": 40.0},  # also matches -pro
+    "openai/gpt-6.2-sol": {"prompt": 2.0, "completion": 10.0},  # also matches -pro
+    "openai/gpt-6-luna": {"prompt": 0.10, "completion": 0.50},
+    "anthropic/claude-haiku-5.5": {"prompt": 0.10, "completion": 0.50},
     "google/gemini-4-argon": {"prompt": 2.0, "completion": 10.0},
+    "google/gemini-4-hydrogen": {"prompt": 1.50, "completion": 7.50},
     "mistralai/mistral-large-4-0": {"prompt": 0.70, "completion": 2.10},
     "anthropic/claude-opus-4-6": {"prompt": 5.0, "completion": 25.0},
     "anthropic/claude-opus-4-5": {"prompt": 5.0, "completion": 25.0},

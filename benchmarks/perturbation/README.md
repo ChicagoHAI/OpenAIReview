@@ -51,28 +51,57 @@ python benchmarks/perturbation/run_benchmark.py --configs configs/full_*.yaml \
 (`openaireview` | `coarse` | `reviewer3`); see `systems/README.md` for setup
 of the third-party systems.
 
+## Testing a PR against the benchmark
+
+`pr_eval.py` reviews rows of the published dataset
+([ChicagoHAI/openaireview-perturbation](https://huggingface.co/datasets/ChicagoHAI/openaireview-perturbation))
+with one code checkout, scores them, and compares two runs. Settings (reviewer
+models, judge, subsets) live in `pr_eval.yaml`. Each reviewer model (currently
+GPT-6 Luna and Claude Haiku 5.5) reviews every row and gets its own comparison.
+
+On GitHub, a maintainer comments `/benchmark` on a pull request (the paper's
+frontier-model rows with text: 34 rows) or `/benchmark smoke` (16 rows, cheaper).
+Larger subsets are local only, to keep costs down. The `Benchmark` workflow
+reviews those rows with the base branch and with the PR merged into it, then
+posts recall per error category with 95% confidence intervals. Read the diff first: the PR's
+code runs with the API key. One-time setup: create a `benchmark` environment
+with an `OPENROUTER_API_KEY` secret.
+
+Locally:
+
+```bash
+pip install -e . datasets rapidfuzz pyyaml
+# a second checkout of main to compare against
+git worktree add ../OpenAIReview-main main
+# from the repo root; results go to ./runs (gitignored), and reruns resume
+python benchmarks/perturbation/pr_eval.py run --code-dir ../OpenAIReview-main --out runs/base
+python benchmarks/perturbation/pr_eval.py run --out runs/head
+python benchmarks/perturbation/pr_eval.py compare runs/base runs/head
+```
+
+`--subset` takes `smoke` (default), `small`, `open` (every row with text),
+or `full --rebuilt rebuilt.jsonl` after running the dataset's `rebuild.py`.
+`--models` runs only the given reviewer models instead of all in the config.
+
 ## Configuration
 
 Configs are YAML files in `configs/`. Copy `default.yaml` and edit to create experiment variants. Committed configs serve as the experiment log.
 
 ```yaml
-max_papers: 5
-length: short              # short (2k-7k words) | medium (7k-17k) | long (>17k)
-error_type: surface         # surface | formal | all
-score_method: llm           # llm | fuzzy | semantic
+system: openaireview        # openaireview | coarse | reviewer3
+input_dir: <perturbed papers>
+results_dir: benchmarks/perturbation/results
+max_tokens: 13000           # truncate each corrupted paper before review
 
-perturb_model: google/gemini-3-flash-preview
-score_model:   google/gemini-3-flash-preview
-
-review_models:
-  - google/gemini-3-flash-preview
-  - z-ai/glm-4.6
-
-review_methods:
+models:
+  - openai/gpt-6-luna
+  - anthropic/claude-haiku-5.5
+methods:
   - zero_shot
   - progressive
 
-results_dir: benchmarks/perturbation/results
+score_method: llm           # llm | fuzzy | semantic
+score_model: openai/gpt-6-luna   # the paper used google/gemini-3-flash-preview
 ```
 
 Papers are streamed from the [proof-pile](https://huggingface.co/datasets/hoskinson-center/proof-pile) dataset and binned by word count.
@@ -117,7 +146,7 @@ The output is meant to be reviewed and edited into a final report in `reports/`.
 
 The scorer uses a two-stage filter:
 1. **Fuzzy substring match** — checks if the perturbed text appears (approximately) in the review comment's quote, using normalized text coverage with a 0.75 threshold.
-2. **LLM-as-judge** — asks a model to rate whether the reviewer's explanation identifies the same error described in the perturbation's `why_wrong` field (score >= 3/5 = match).
+2. **LLM-as-judge** — asks a model to rate whether the reviewer's explanation identifies the same error described in the perturbation's `why_wrong` field (score >= 3/5 = match by default; the paper and `pr_eval.yaml` use >= 4).
 
 ## Known Limitations
 

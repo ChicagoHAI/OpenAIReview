@@ -3,10 +3,13 @@ from reviewer.client import chat
 from reviewer.utils import _normalize_for_match, _quote_coverage
 
 from rapidfuzz import fuzz
-from sentence_transformers import SentenceTransformer, util
 
 _FUZZY_QUOTE_THRESHOLD = 0.75
 _LLM_GATE_THRESHOLD = 0.7
+# Output budget per judge call. The reply is one digit, but reasoning models
+# (e.g. google/gemini-4-hydrogen, ~200-250 thinking tokens) count their
+# thinking against it and return nothing at small budgets.
+JUDGE_MAX_TOKENS = 1024
 
 
 def score_review(perturbations: list[Perturbation],
@@ -14,7 +17,8 @@ def score_review(perturbations: list[Perturbation],
                  model: str,
                  method: str = "llm",
                  threshold: int = 3,
-                 substring_gate: bool = False) -> PerturbationResult:
+                 substring_gate: bool = False,
+                 judge_max_tokens: int = JUDGE_MAX_TOKENS) -> PerturbationResult:
     n_injected = len(perturbations)
     n_total_comments = len(review_comments)
 
@@ -32,7 +36,7 @@ def score_review(perturbations: list[Perturbation],
             elif method == "llm":
                 explanation_match = _explanation_match_llm(
                     comment.get('explanation', ''), p.why_wrong, model,
-                    threshold=threshold,
+                    threshold=threshold, max_tokens=judge_max_tokens,
                 )
             elif method == "semantic":
                 explanation_match = _explanation_match_semantic(comment.get('explanation', ''), p.why_wrong)
@@ -84,12 +88,13 @@ Reference description: {why_wrong}
 Reviewer explanation: {explanation}
 """
 
-def _explanation_match_llm(explanation, why_wrong, model, threshold: int = 3) -> bool:
+def _explanation_match_llm(explanation, why_wrong, model, threshold: int = 3,
+                           max_tokens: int = JUDGE_MAX_TOKENS) -> bool:
     prompt = PROMPT.format(explanation=explanation, why_wrong=why_wrong)
     response, usage = chat(
         messages=[{"role": "user", "content": prompt}],
         model=model,
-        max_tokens=16,
+        max_tokens=max_tokens,
     )
 
     try:
@@ -103,6 +108,8 @@ def _explanation_match_fuzzy(explanation, why_wrong) -> bool:
     return fuzz.token_set_ratio(explanation, why_wrong) >= 70
 
 def _explanation_match_semantic(explanation, why_wrong) -> bool:
+    from sentence_transformers import SentenceTransformer, util  # heavy; only this method needs it
+
     model = SentenceTransformer('all-MiniLM-L6-v2')
 
     emb1 = model.encode(explanation, convert_to_tensor=True) 

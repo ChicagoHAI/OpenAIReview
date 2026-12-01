@@ -126,26 +126,36 @@ jobs:
           path: runs/base
           key: pr-eval-${{ steps.cmd.outputs.subset }}-${{ steps.sha.outputs.base }}
 
+      # Both review steps keep going on failure (some rows may still have
+      # finished); the compare step fails if either side has no results.
+      # Output is also saved to runs/*.log for the failure comment.
       - name: Review with base code
         # Rows already in the restored cache are skipped; failed rows retry.
         continue-on-error: true
+        shell: bash  # -o pipefail, so tee keeps the exit status
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: >
-          .venv/bin/python base/benchmarks/perturbation/pr_eval.py run
-          --subset ${{ steps.cmd.outputs.subset }} --code-dir base --out runs/base --parallel 8
+        run: |
+          mkdir -p runs
+          .venv/bin/python base/benchmarks/perturbation/pr_eval.py run \
+            --subset ${{ steps.cmd.outputs.subset }} --code-dir base --out runs/base --parallel 8 \
+            2>&1 | tee runs/base.log
 
       - name: Review with PR code
         continue-on-error: true
+        shell: bash
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: >
-          .venv/bin/python base/benchmarks/perturbation/pr_eval.py run
-          --subset ${{ steps.cmd.outputs.subset }} --code-dir head --out runs/head --parallel 8
+        run: |
+          .venv/bin/python base/benchmarks/perturbation/pr_eval.py run \
+            --subset ${{ steps.cmd.outputs.subset }} --code-dir head --out runs/head --parallel 8 \
+            2>&1 | tee runs/head.log
 
       - name: Compare and comment
+        shell: bash
         run: |
-          .venv/bin/python base/benchmarks/perturbation/pr_eval.py compare runs/base runs/head --markdown report.md
+          .venv/bin/python base/benchmarks/perturbation/pr_eval.py compare runs/base runs/head --markdown report.md \
+            2>&1 | tee runs/compare.log
           printf '\n[Run log and raw results](%s) · tested `%s`\n' "$RUN_URL" "${{ steps.sha.outputs.merged_head }}" >> report.md
           gh pr comment "$PR" -R "$REPO" --body-file report.md
 
@@ -155,6 +165,7 @@ jobs:
         with:
           name: benchmark-results
           path: |
+            runs/*.log
             runs/*/*/run.json
             runs/*/*/rows/*/result.json
             runs/*/*/rows/*/review.log
@@ -163,4 +174,13 @@ jobs:
 
       - name: Report failure
         if: failure() && env.COMMENTED != '1'
-        run: gh pr comment "$PR" -R "$REPO" --body "Benchmark failed. See the [run log]($RUN_URL)."
+        run: |
+          # Quote the last error from the review/compare output, if any.
+          err=$(cat runs/compare.log runs/base.log runs/head.log 2>/dev/null \
+                | grep -E '^[A-Za-z_.]*(Error|Exception|Exit)[A-Za-z]*:|^No .* results|^No reviewer model|FAILED' \
+                | tail -n 1 | cut -c1-500)
+          {
+            echo "Benchmark failed. See the [run log]($RUN_URL)."
+            if [ -n "$err" ]; then printf '\n```\n%s\n```\n' "$err"; fi
+          } > failure.md
+          gh pr comment "$PR" -R "$REPO" --body-file failure.md

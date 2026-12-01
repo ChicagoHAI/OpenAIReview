@@ -462,7 +462,16 @@ def format_report(base_runs: dict[str, dict], head_runs: dict[str, dict]) -> str
 
 
 def cmd_compare(args: argparse.Namespace) -> None:
-    md = format_report(load_runs(args.base), load_runs(args.head))
+    base_runs, head_runs = load_runs(args.base), load_runs(args.head)
+    # Nothing to compare means a run crashed (e.g. bad API key, no credits):
+    # fail rather than post an empty report.
+    for name, runs, path in (("base", base_runs, args.base), ("head", head_runs, args.head)):
+        if not runs:
+            raise SystemExit(f"No {name} results in {path}; the {name} run failed before finishing.")
+    if not set(base_runs) & set(head_runs):
+        raise SystemExit(f"No reviewer model has results in both runs "
+                         f"(base: {sorted(base_runs)}, head: {sorted(head_runs)}).")
+    md = format_report(base_runs, head_runs)
     if args.markdown:
         args.markdown.write_text(md)
     print(md)

@@ -138,3 +138,11 @@ def test_report_has_one_section_per_model(tmp_path):
     assert md.count("#### Reviewer") == 2 and "`a/x`" in md and "`b/y`" in md
     assert md.count("Recall 25.0% → 50.0%") == 2
     assert "Only one run has results for: `c/z`" in md
+
+
+def test_compare_fails_without_results(tmp_path):
+    import argparse
+    (tmp_path / "base").mkdir(); (tmp_path / "head").mkdir()
+    args = argparse.Namespace(base=tmp_path / "base", head=tmp_path / "head", markdown=None)
+    with pytest.raises(SystemExit, match="No base results"):
+        pr_eval.cmd_compare(args)

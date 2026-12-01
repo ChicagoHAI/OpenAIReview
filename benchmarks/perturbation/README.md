@@ -59,10 +59,9 @@ with one code checkout, scores them, and compares two runs. Settings (reviewer
 models, judge, subsets) live in `pr_eval.yaml`. Each reviewer model (currently
 GPT-6 Luna and Claude Haiku 5.5) reviews every row and gets its own comparison.
 
-On GitHub, a maintainer comments on a pull request with one of three tiers:
-`/benchmark smoke` (16 rows; also plain `/benchmark`), `/benchmark small`
-(the paper's frontier-model rows with text, 34 rows) or `/benchmark full`
-(every row with text, 107 rows). The `Benchmark` workflow
+On GitHub, a maintainer comments `/benchmark` on a pull request (the paper's
+frontier-model rows with text: 34 rows) or `/benchmark smoke` (16 rows, cheaper).
+Larger subsets are local only, to keep costs down. The `Benchmark` workflow
 reviews those rows with the base branch and with the PR merged into it, then
 posts recall per error category with 95% confidence intervals. Read the diff first: the PR's
 code runs with the API key. One-time setup: create a `benchmark` environment

@@ -223,6 +223,12 @@ Then in any Claude Code project:
 
 Finally, run `openaireview serve` to see results.
 
+For a second review after revision, use `/openaireview paper.tex --revision-loop`
+in the skill. Each draft gets a separate workspace. A fresh panel reviews the
+new manuscript before a chair checks earlier actions against current evidence.
+The [revision workflow](src/reviewer/skill/references/revision_loop.md) describes
+the two-pass default, role selection, author permissions and stopping rules.
+
 ## Development
 
 Install with dev dependencies (includes pytest):

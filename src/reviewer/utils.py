@@ -3,10 +3,29 @@
 import json
 import re
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import tiktoken
 
 from .models import Comment, SEVERITY_VALUES
+
+
+def load_matching_result(path: Path, paragraphs: list[dict], option: str) -> dict | None:
+    """Method blocks share a single paragraph index space in the viewer."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as error:
+        raise ValueError(f"Cannot read existing result {path}: {error}") from error
+    if not isinstance(data, dict) or not isinstance(data.get("methods"), dict):
+        raise ValueError(f"Invalid result file {path}. Choose a new output directory.")
+    if data.get("paragraphs") != paragraphs:
+        raise ValueError(
+            f"Different manuscript paragraphs in {path}. "
+            f"Use {option} or --output-dir to save a separate revision."
+        )
+    return data
 
 
 def _get_encoding():

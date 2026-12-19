@@ -10,7 +10,7 @@ Expects these files in the review workspace:
     final_issues.json      -- array of {title, quote, explanation, comment_type, severity}
     overall_assessment.txt -- overall assessment paragraph (optional)
 
-Merges with existing review_results/<slug>.json if present, preserving other methods.
+Merges with existing review_results/<slug>.json only for matching paragraphs, preserving other methods.
 """
 
 import argparse
@@ -46,7 +46,9 @@ def main():
     overall = overall_path.read_text().strip() if overall_path.exists() else ""
 
     # Split into paragraphs and locate quotes
-    from reviewer.utils import split_into_paragraphs, locate_comment_in_document
+    from reviewer.utils import (
+        load_matching_result, locate_comment_in_document, split_into_paragraphs,
+    )
 
     paragraphs = split_into_paragraphs(text)
     indexed = [{"index": i, "text": p} for i, p in enumerate(paragraphs)]
@@ -82,8 +84,12 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"{slug}.json"
 
-    if output_path.exists():
-        data = json.loads(output_path.read_text(encoding='utf-8'))
+    try:
+        data = load_matching_result(output_path, indexed, "--slug-suffix")
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
+    if data is not None:
         data["methods"][args.method_key] = method_data
     else:
         data = {

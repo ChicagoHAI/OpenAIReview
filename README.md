@@ -1,6 +1,7 @@
 # OpenAIReview
 
 [![PyPI version](https://img.shields.io/pypi/v/openaireview.svg)](https://pypi.org/project/openaireview/)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/VbKEkDmv5)
 
 Our goal is provide thorough and detailed reviews to help researchers conduct the best research. See more examples [here](https://openaireview.github.io/).
 
@@ -301,6 +302,10 @@ python generate_report.py results/
 ```
 
 The config picks the review system per run via `system: openaireview | coarse | reviewer3`; adapter setup for third-party systems is in `systems/README.md`. Scoring uses a two-stage filter: a fuzzy substring match on the perturbed text against the comment quote, then an LLM judge rating (≥3/5) on whether the explanation identifies the same error. See `benchmarks/perturbation/README.md` for error-type taxonomy, results layout, and known limitations.
+
+## Community
+
+Interested in discussing the project, proposing ideas or becoming a core contributor? Join us on [Discord](https://discord.gg/VbKEkDmv5). See [CONTRIBUTING.md](CONTRIBUTING.md) for how to submit changes.
 
 ## Related Resources
 

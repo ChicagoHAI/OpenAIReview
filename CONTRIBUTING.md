@@ -45,6 +45,10 @@ If modifying PDF parsing (`parsers.py`):
 - OCR engines (Mistral, DeepSeek) are optional — code must work without them installed
 - The fallback chain (Mistral > DeepSeek > Marker > pymupdf4llm) should always end with pymupdf4llm
 
+## Response Times
+
+We aim to respond to new issues and PRs within about a week. If you haven't heard back after that, feel free to ping us on the issue or PR, or on [Discord](https://discord.gg/VbKEkDmv5).
+
 ## Questions
 
-Open an issue at https://github.com/ChicagoHAI/OpenAIReview/issues
+Open an issue at https://github.com/ChicagoHAI/OpenAIReview/issues, or ask on [Discord](https://discord.gg/VbKEkDmv5).

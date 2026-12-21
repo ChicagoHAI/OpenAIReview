@@ -153,3 +153,5 @@ The scorer uses a two-stage filter:
 - The perturb stage targets `n_per_error=2` perturbations per error type (8 total per paper), but the LLM often reuses the same candidate span for both, causing the validator to reject the duplicate. Typical yield is ~4-5 per paper.
 - Fuzzy substring matching can miss catches where the reviewer heavily paraphrases the quoted text.
 - `cost_usd` from OpenRouter metadata is unreliable for some models (notably qwen).
+
+<!-- No-op change to test the /benchmark workflow. -->

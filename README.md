@@ -5,6 +5,8 @@
 
 Our goal is provide thorough and detailed reviews to help researchers conduct the best research. See more examples [here](https://openaireview.github.io/).
 
+**Try it on the web:** [openaireview.org](https://openaireview.org/reviewer.html), no install needed.
+
 ![Example](assets/example.png)
 
 ## Installation

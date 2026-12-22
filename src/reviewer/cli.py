@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -162,14 +163,30 @@ def cmd_review(args: argparse.Namespace) -> None:
     try:
         existing = load_matching_result(output_file, paper_data["paragraphs"], "--name")
     except ValueError as error:
-        print(error, file=sys.stderr)
-        sys.exit(1)
-    if existing is not None:
-        existing["methods"].update(paper_data["methods"])
-        paper_data = existing
-
-    output_file.write_text(json.dumps(paper_data, indent=2))
+        print(f"{error} Saving completed review separately.", file=sys.stderr)
+        output_file = _save_separate_result(output_file, paper_data)
+    else:
+        if existing is not None:
+            existing["methods"].update(paper_data["methods"])
+            paper_data = existing
+        output_file.write_text(json.dumps(paper_data, indent=2))
     print(f"Results saved to: {output_file}")
+
+
+def _save_separate_result(target: Path, data: dict) -> Path:
+    """Reserve a new viewer slug without overwriting another completed review."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stem = f"{target.stem}-{stamp}"
+    candidate = target.with_name(f"{stem}.json")
+    suffix = 1
+    while True:
+        try:
+            with candidate.open("x", encoding="utf-8") as stream:
+                json.dump({**data, "slug": candidate.stem}, stream, indent=2)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+            candidate = target.with_name(f"{stem}-{suffix}.json")
 
 
 def _indexed_paragraphs(paragraphs: list[str], was_ocr: bool) -> list[dict]:

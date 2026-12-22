@@ -75,3 +75,35 @@ def test_invalid_target_is_not_overwritten(write, invalid):
         write(OLD, "beta")
     assert exc.value.code != 0
     assert target.read_text() == invalid
+
+
+def test_changed_target_keeps_both_progressive_results(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "paper.txt"
+    src.write_text(OLD)
+    target = tmp_path / "paper.json"
+    other = '{"paragraphs": [{"index": 0, "text": "Another draft"}], "methods": {}}'
+
+    def review(*args, **kwargs):
+        target.write_text(other)
+        return (ReviewResult("progressive", "paper", overall_feedback="consolidated"),
+                ReviewResult("progressive_full", "paper", overall_feedback="original"))
+
+    monkeypatch.setattr(sys, "argv", ["openaireview", "review", str(src), "--name", "paper",
+                                     "--method", "progressive", "--model", "test",
+                                     "--output-dir", str(tmp_path)])
+    taken = tmp_path / "paper-20261222-120000.json"
+    taken.write_text("previous review")
+    with patch("reviewer.method_progressive.review_progressive", side_effect=review), \
+            patch("reviewer.cli.datetime") as clock:
+        clock.now.return_value.strftime.return_value = "20261222-120000"
+        cli.main()
+
+    assert target.read_text() == other
+    assert taken.read_text() == "previous review"
+    saved = tmp_path / "paper-20261222-120000-2.json"
+    assert str(saved) in capsys.readouterr().out
+    data = json.loads(saved.read_text())
+    assert data["slug"] == saved.stem
+    assert data["paragraphs"] == [{"index": 0, "text": OLD}]
+    assert data["methods"]["progressive__test"]["overall_feedback"] == "consolidated"
+    assert data["methods"]["progressive_original__test"]["overall_feedback"] == "original"

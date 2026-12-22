@@ -52,7 +52,13 @@ python3 $SKILL_DIR/scripts/prepare_workspace.py "<input>" \
 
 Replace `<input>` with the paper path or URL from the user's message. The script auto-detects input type (PDF, arXiv URL, `.tex`/`.txt`/`.md`), downloads if needed (arXiv HTML preferred, PDF fallback), parses, splits into sections, and writes the workspace to `./review_results/<slug>_review/`.
 
-Note the SLUG, REVIEW_DIR, and section list from the output.
+Note the SLUG, REVIEW_DIR, and section list from the output. Before Pass A, check that the result file can accept this draft.
+
+```bash
+python3 $SKILL_DIR/scripts/save_viz_json.py ./review_results/<slug>_review --slug-suffix _skill --check-only
+```
+
+If the check fails, stop and show the error. For a conflicting draft, ask the user for a different suffix (for example, `_skill_v2`) and repeat the check. Record the suffix that passed for Step 6.
 
 ---
 
@@ -196,17 +202,17 @@ Write the final issues and overall assessment to the workspace, then run the viz
 
    Do NOT restate all findings as prose — that's what the comment list is for.
 
-3. **Run**:
+3. **Save** with the exact suffix checked in Step 1 (default `_skill`).
 ```bash
-python3 $SKILL_DIR/scripts/save_viz_json.py ./review_results/<slug>_review --slug-suffix _skill
+python3 $SKILL_DIR/scripts/save_viz_json.py ./review_results/<slug>_review --slug-suffix <suffix>
 ```
 
-The script reads `metadata.json`, `full_text.md`, `final_issues.json`, and `overall_assessment.txt` from the workspace, builds the viz JSON, and saves to `./review_results/<slug>_skill.json` (the `_skill` suffix distinguishes skill output from the normal CLI pipeline).
+The script reads `metadata.json`, `full_text.md`, `final_issues.json`, and `overall_assessment.txt` from the workspace, builds the viz JSON, and checks the destination again before saving. If the file changed to a different draft, keep the workspace and retry with a new suffix. Report the actual path printed after a successful save.
 
 Tell the user:
 
 ```
-Results saved to ./review_results/<slug>_skill.json
+Results saved to <printed path>
 
 To visualize:
   openaireview serve

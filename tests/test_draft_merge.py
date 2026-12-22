@@ -107,3 +107,30 @@ def test_changed_target_keeps_both_progressive_results(tmp_path, monkeypatch, ca
     assert data["paragraphs"] == [{"index": 0, "text": OLD}]
     assert data["methods"]["progressive__test"]["overall_feedback"] == "consolidated"
     assert data["methods"]["progressive_original__test"]["overall_feedback"] == "original"
+
+
+def test_skill_checks_destination_before_findings_and_rechecks_at_save(tmp_path, monkeypatch, capsys):
+    (tmp_path / "metadata.json").write_text(json.dumps({"slug": "paper", "title": "Toy"}))
+    (tmp_path / "full_text.md").write_text(NEW)
+    other = json.dumps({"paragraphs": [{"index": 0, "text": OLD}], "methods": {}})
+    target = tmp_path / "paper_skill.json"
+    target.write_text(other)
+    args = ["save", str(tmp_path), "--output-dir", str(tmp_path), "--slug-suffix"]
+    monkeypatch.setattr(sys, "argv", [*args, "_skill", "--check-only"])
+    with pytest.raises(SystemExit):
+        save_viz_json.main()
+    assert "Different manuscript" in capsys.readouterr().err
+    assert target.read_text() == other
+
+    chosen = tmp_path / "paper_v2.json"
+    monkeypatch.setattr(sys, "argv", [*args, "_v2", "--check-only"])
+    save_viz_json.main()
+    assert str(chosen) in capsys.readouterr().out
+    assert not chosen.exists()
+
+    chosen.write_text(other)
+    (tmp_path / "final_issues.json").write_text("[]")
+    monkeypatch.setattr(sys, "argv", [*args, "_v2"])
+    with pytest.raises(SystemExit):
+        save_viz_json.main()
+    assert chosen.read_text() == other

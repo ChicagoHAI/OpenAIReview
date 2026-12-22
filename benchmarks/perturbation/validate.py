@@ -4,9 +4,12 @@ Checks:
 1. Perturbed text differs from original
 2. No two perturbations target overlapping text spans
 3. Replacement won't create garbled text at boundaries
+4. (opt-in) Replacement keeps the span's citations, cross-references, labels
+   and LaTeX balance
 """
 
 from .models import Perturbation
+from .side_effects import structural_side_effects
 
 def _replacement_creates_garbage(
     paper_text: str, idx: int, original: str, perturbed: str,
@@ -28,8 +31,13 @@ def _replacement_creates_garbage(
 def validate_perturbations(
     perturbations: list[Perturbation],
     paper_text: str,
+    reject_side_effects: bool = False,
 ) -> tuple[list[Perturbation], list[tuple[Perturbation, str]]]:
     """Validate perturbations against the paper text.
+
+    With `reject_side_effects`, also drops perturbations whose replacement
+    removes citation keys, cross-references or labels, or changes the span's
+    begin/end, brace or math-delimiter balance.
 
     Returns (valid, rejected) where rejected is a list of (perturbation, reason).
     """
@@ -65,7 +73,14 @@ def validate_perturbations(
             rejected.append((p, "replacement would create garbled text at boundaries"))
             continue
 
-        # Check 4: quick LLM check to make sure perturbation is good quality?
+        # Check 4 (opt-in): the edit changes the claim, not the span's structure
+        if reject_side_effects:
+            effects = structural_side_effects(p.original, p.perturbed)
+            if effects:
+                rejected.append((p, "structural side effects: " + "; ".join(effects)))
+                continue
+
+        # Check 5: quick LLM check to make sure perturbation is good quality?
 
         occupied.append((idx, span_end))
         valid.append(p)

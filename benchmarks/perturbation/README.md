@@ -148,6 +148,20 @@ The scorer uses a two-stage filter:
 1. **Fuzzy substring match** — checks if the perturbed text appears (approximately) in the review comment's quote, using normalized text coverage with a 0.75 threshold.
 2. **LLM-as-judge** — asks a model to rate whether the reviewer's explanation identifies the same error described in the perturbation's `why_wrong` field (score >= 3/5 = match by default; the paper and `pr_eval.yaml` use >= 4).
 
+## Structural side effects
+
+A perturbation should change what a span claims and leave the rest of it alone. `side_effects.py` compares a span before and after the edit and reports citation keys, cross-references and labels the replacement drops, and changes to the span's `\begin`/`\end`, brace or math-delimiter balance.
+
+```bash
+# report on the published dataset (no LLM calls)
+python -m benchmarks.perturbation.analyses.side_effects
+python -m benchmarks.perturbation.analyses.side_effects --examples 5 --json side_effects.json
+```
+
+On the published dataset this flags 372 of 2,337 scored edits (15.9%): 0.2% of Surface edits and about a quarter of Claim and Experimental edits, where the generator rewrites whole passages.
+
+`validate_perturbations(..., reject_side_effects=True)` drops such edits before injection. It is off by default, so existing manifests and results are unchanged. For errors that remove text by design (`missing_case`), a dropped reference can be part of the error, so read the flag there as a report.
+
 ## Known Limitations
 
 - The perturb stage targets `n_per_error=2` perturbations per error type (8 total per paper), but the LLM often reuses the same candidate span for both, causing the validator to reject the duplicate. Typical yield is ~4-5 per paper.

@@ -14,6 +14,7 @@ from .models import (
     SpanType,
 )
 from .score import score_review
+from .side_effects import find_side_effects, structural_side_effects
 from .validate import validate_perturbations
 
 __all__ = [
@@ -21,6 +22,8 @@ __all__ = [
     "extract_candidates",
     "generate_perturbations",
     "validate_perturbations",
+    "find_side_effects",
+    "structural_side_effects",
 
     "inject_perturbations",
     "score_review",

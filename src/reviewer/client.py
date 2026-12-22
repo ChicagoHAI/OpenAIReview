@@ -1,11 +1,14 @@
 """API client with support for OpenRouter, OpenAI, Anthropic, Gemini, and Mistral."""
 
 import os
+import random
 import re
 import sys
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
 try:
     from dotenv import load_dotenv
@@ -41,7 +44,9 @@ def _make_client(name: str) -> tuple[OpenAI, str, str | None]:
     """Build an OpenAI client for a known, available provider."""
     env_var, base_url, prefix = PROVIDERS[name]
     api_key = os.environ.get(env_var)
-    kwargs = {"api_key": api_key}
+    # Retries are handled in chat() below, so disable the SDK's own retry
+    # loop to avoid retrying twice for the same failure.
+    kwargs = {"api_key": api_key, "max_retries": 0}
     # OPENAI_BASE_URL overrides default for OpenAI (e.g. EU endpoint, Azure)
     if name == "openai" and os.environ.get("OPENAI_BASE_URL"):
         kwargs["base_url"] = os.environ["OPENAI_BASE_URL"]
@@ -88,7 +93,8 @@ def get_client(provider: str | None = None, model: str | None = None) -> tuple[O
                 file=sys.stderr,
             )
             sys.exit(1)
-        kwargs = {"api_key": api_key}
+        # See _make_client: chat() owns the retry loop.
+        kwargs = {"api_key": api_key, "max_retries": 0}
         if base_url:
             kwargs["base_url"] = base_url
         display = requested.replace("_", " ").title()
@@ -184,13 +190,66 @@ def _apply_reasoning(
     # Mistral: no reasoning token support as of 2026-03
 
 
+# Retry policy for temporary API errors (rate limits, server errors,
+# timeouts). Waits grow exponentially from _RETRY_BASE_WAIT with jitter,
+# capped at _RETRY_MAX_WAIT, unless the provider sends Retry-After.
+_RETRY_BASE_WAIT = 2.0
+_RETRY_MAX_WAIT = 60.0
+
+
+def _is_retryable_error(error: Exception) -> bool:
+    """True for temporary failures worth retrying: 429, 5xx, timeouts and
+    connection errors. Auth errors and other 4xx fail immediately, since
+    retrying them cannot succeed."""
+    if isinstance(error, (APITimeoutError, APIConnectionError)):
+        return True
+    if isinstance(error, APIStatusError):
+        return error.status_code == 429 or error.status_code >= 500
+    return False
+
+
+def _retry_after_seconds(error: Exception) -> float | None:
+    """Seconds from the provider's Retry-After header, if it sent one.
+    The header is either a number of seconds or an HTTP date."""
+    response = getattr(error, "response", None)
+    if response is None:
+        return None
+    value = response.headers.get("retry-after")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at is None:
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def _retry_wait(attempt: int, error: Exception) -> float:
+    """How long to wait before the next attempt. Respects Retry-After when
+    the provider sends it; otherwise exponential backoff with jitter so
+    concurrent runs don't all retry at the same moment."""
+    retry_after = _retry_after_seconds(error)
+    if retry_after is not None:
+        return min(retry_after, _RETRY_MAX_WAIT)
+    wait = min(_RETRY_BASE_WAIT * 2 ** attempt, _RETRY_MAX_WAIT)
+    return wait + random.uniform(0, wait / 2)
+
+
 def chat(
     messages: list[dict],
     model: str = "anthropic/claude-opus-5.5",
     temperature: float | None = 0.0,
     max_tokens: int = 16384,
     reasoning_effort: str | None = None,
-    retries: int = 3,
+    retries: int = 5,
     provider: str | None = None,
 ) -> tuple[str, dict]:
     """Call a chat API. Returns (response_text, usage_dict).
@@ -275,10 +334,10 @@ def chat(
                 break  # break out of error-retry loop to increase max_tokens
 
             except Exception as e:
-                if attempt == retries - 1:
+                if attempt == retries - 1 or not _is_retryable_error(e):
                     raise
-                wait = 2 ** attempt
-                print(f"  API error (attempt {attempt+1}): {e}. Retrying in {wait}s...")
+                wait = _retry_wait(attempt, e)
+                print(f"  API error (attempt {attempt+1}): {e}. Retrying in {wait:.1f}s...")
                 time.sleep(wait)
         else:
             # All error retries exhausted without getting any response

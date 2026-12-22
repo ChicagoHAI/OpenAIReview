@@ -5,7 +5,10 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
+
+from .utils import OCR_DISCLAIMER, load_matching_result, split_into_paragraphs
 
 try:
     from dotenv import load_dotenv
@@ -16,7 +19,6 @@ except ImportError:
 
 DEFAULT_MODEL = os.environ.get("MODEL", "anthropic/claude-opus-5.5")
 _BENCHMARKS_DIR = Path(__file__).parent.parent.parent / "benchmarks"
-OCR_DISCLAIMER = "This document was extracted by OCR engine and could contain mistakes."
 
 def slugify(name: str) -> str:
     """Convert a name to a URL-friendly slug."""
@@ -44,7 +46,6 @@ def cmd_review(args: argparse.Namespace) -> None:
     from .method_local import review_local
     from .method_zero_shot import review_zero_shot
     from .parsers import is_url, parse_document
-    from .utils import split_into_paragraphs
 
     # Set provider env var early so client.get_client() picks it up
     provider = getattr(args, "provider", None)
@@ -92,6 +93,15 @@ def cmd_review(args: argparse.Namespace) -> None:
     if was_ocr:
         print("  Source: OCR (notation auto-correction applied)")
 
+    output_dir = Path(args.output_dir)
+    output_file = output_dir / f"{slug}.json"
+    # Check before spending model tokens, then read again at merge time.
+    try:
+        load_matching_result(output_file, _indexed_paragraphs(paragraphs, was_ocr), "--name")
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
+
     method = args.method
     print(f"Running method: {method}...")
 
@@ -122,9 +132,7 @@ def cmd_review(args: argparse.Namespace) -> None:
     print(f"  Found {result.num_comments} comments")
 
     # Build output JSON
-    output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_file = output_dir / f"{slug}.json"
 
     # Build viz-compatible data. For `progressive`, also save the
     # pre-consolidation comments under a separate `progressive_original__*`
@@ -152,17 +160,39 @@ def cmd_review(args: argparse.Namespace) -> None:
         paper_data["methods"][extra_key] = extra_data["methods"][extra_key]
 
     # Merge with existing file if present
-    if output_file.exists():
-        try:
-            existing = json.loads(output_file.read_text())
-            for _m, k, _r in method_blocks:
-                existing["methods"][k] = paper_data["methods"][k]
+    try:
+        existing = load_matching_result(output_file, paper_data["paragraphs"], "--name")
+    except ValueError as error:
+        print(f"{error} Saving completed review separately.", file=sys.stderr)
+        output_file = _save_separate_result(output_file, paper_data)
+    else:
+        if existing is not None:
+            existing["methods"].update(paper_data["methods"])
             paper_data = existing
-        except (json.JSONDecodeError, KeyError):
-            pass
-
-    output_file.write_text(json.dumps(paper_data, indent=2))
+        output_file.write_text(json.dumps(paper_data, indent=2))
     print(f"Results saved to: {output_file}")
+
+
+def _save_separate_result(target: Path, data: dict) -> Path:
+    """Reserve a new viewer slug without overwriting another completed review."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stem = f"{target.stem}-{stamp}"
+    candidate = target.with_name(f"{stem}.json")
+    suffix = 1
+    while True:
+        try:
+            with candidate.open("x", encoding="utf-8") as stream:
+                json.dump({**data, "slug": candidate.stem}, stream, indent=2)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+            candidate = target.with_name(f"{stem}-{suffix}.json")
+
+
+def _indexed_paragraphs(paragraphs: list[str], was_ocr: bool) -> list[dict]:
+    if was_ocr:
+        paragraphs = paragraphs + [OCR_DISCLAIMER]
+    return [{"index": i, "text": p} for i, p in enumerate(paragraphs)]
 
 
 def _build_paper_json(
@@ -175,9 +205,7 @@ def _build_paper_json(
     was_ocr: bool,
 ) -> dict:
     """Build viz-compatible JSON structure for a paper."""
-    if was_ocr:
-        paragraphs = paragraphs + [OCR_DISCLAIMER]
-    para_list = [{"index": i, "text": p} for i, p in enumerate(paragraphs)]
+    para_list = _indexed_paragraphs(paragraphs, was_ocr)
 
     comments = []
     for i, c in enumerate(result.comments):

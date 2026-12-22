@@ -3,10 +3,45 @@
 import json
 import re
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import tiktoken
 
 from .models import Comment, SEVERITY_VALUES
+
+
+OCR_DISCLAIMER = "This document was extracted by OCR engine and could contain mistakes."
+
+
+def _with_ocr_disclaimer(paragraphs: list[dict]) -> list[dict]:
+    return paragraphs + [{"index": len(paragraphs), "text": OCR_DISCLAIMER}]
+
+
+def load_matching_result(path: Path, paragraphs: list[dict], option: str) -> dict | None:
+    """Method blocks share a single paragraph index space in the viewer."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as error:
+        raise ValueError(f"Cannot read existing result {path}: {error}") from error
+    if not isinstance(data, dict) or not isinstance(data.get("methods"), dict):
+        raise ValueError(f"Invalid result file {path}. Choose a new output directory.")
+    stored = data.get("paragraphs")
+    if stored == paragraphs:
+        return data
+
+    # Only the CLI appends this display-only row. Preserve it in either order.
+    if isinstance(stored, list) and stored and paragraphs:
+        if stored == _with_ocr_disclaimer(paragraphs):
+            return data
+        if paragraphs == _with_ocr_disclaimer(stored):
+            data["paragraphs"] = paragraphs
+            return data
+    raise ValueError(
+        f"Different manuscript paragraphs in {path}. "
+        f"Use {option} or --output-dir to save a separate revision."
+    )
 
 
 def _get_encoding():

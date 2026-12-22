@@ -8,11 +8,15 @@ equations, theorems, and key claims. For each passage:
   4. Post-hoc consolidation: one final call to deduplicate and prune low-confidence issues
 """
 
+import hashlib
 import json
+import os
+import re
 from datetime import date
+from pathlib import Path
 
 from .client import chat
-from .models import ReviewResult
+from .models import Comment, ReviewResult
 from .prompts import (
     CONSOLIDATION_PROMPT,
     DEEP_CHECK_PROGRESSIVE_PROMPT as DEEP_CHECK_PROMPT,
@@ -195,6 +199,55 @@ def consolidate_comments(
 
 
 # ---------------------------------------------------------------------------
+# Checkpoint / resume
+#
+# A progressive run makes two API calls per passage, so a crash near the end
+# (rate limit, provider outage) used to lose every completed passage. After
+# each passage finishes, progress is saved to a checkpoint file keyed by
+# paper, method and model. A rerun with the same key resumes from the next
+# unfinished passage, with the running summary restored so later passages
+# get the same context. The checkpoint is deleted when the run succeeds.
+# ---------------------------------------------------------------------------
+
+CHECKPOINT_DIR = Path(".openaireview-checkpoints")
+
+
+def _checkpoint_path(paper_slug: str, model: str, checkpoint_dir: Path) -> Path:
+    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", paper_slug).strip("-") or "paper"
+    model_key = hashlib.sha256(model.encode()).hexdigest()[:8]
+    return checkpoint_dir / f"{safe_slug}-progressive-{model_key}.json"
+
+
+def _load_checkpoint(path: Path, expected: dict) -> dict | None:
+    """Return saved progress if the checkpoint matches this run, else None.
+    A checkpoint for a different document or passage split is ignored, so a
+    changed paper never resumes from stale state."""
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    for key, value in expected.items():
+        if saved.get(key) != value:
+            return None
+    return saved
+
+
+def _save_checkpoint(path: Path, state: dict) -> None:
+    """Write the checkpoint atomically, so a crash mid-write can't leave a
+    corrupt file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2))
+    os.replace(tmp_path, path)
+
+
+def _comment_from_dict(data: dict) -> Comment:
+    fields = {"title", "quote", "explanation", "comment_type",
+              "paragraph_index", "severity", "suggested_fix"}
+    return Comment(**{k: v for k, v in data.items() if k in fields})
+
+
+# ---------------------------------------------------------------------------
 # Main review function
 # ---------------------------------------------------------------------------
 
@@ -206,6 +259,7 @@ def review_progressive(
     skip_nontechnical: bool = False,
     window_size: int = 3,
     ocr: bool = False,
+    checkpoint_dir: str | Path | None = None,
 ) -> tuple[ReviewResult, ReviewResult]:
     """Review a paper using progressive summary approach.
 
@@ -214,6 +268,10 @@ def review_progressive(
       2. Deep-check with running summary + window context
       3. Update the running summary
     Then consolidate all comments in a final pass.
+
+    Progress is checkpointed after each passage (see CHECKPOINT_DIR), so
+    rerunning after a crash resumes instead of starting over. The
+    checkpoint is removed once the run completes.
 
     Returns (consolidated_result, full_result).
     """
@@ -235,8 +293,45 @@ def review_progressive(
     running_summary = ""
     all_comments = []
     skipped = 0
+    start_idx = 0
 
-    for idx in range(len(passages)):
+    # Resume from a checkpoint left by an interrupted run of the same
+    # paper/method/model, if one exists and still matches this document.
+    checkpoint_file = _checkpoint_path(
+        paper_slug, model, Path(checkpoint_dir) if checkpoint_dir else CHECKPOINT_DIR
+    )
+    checkpoint_key = {
+        "paper_slug": paper_slug,
+        "method": "progressive",
+        "model": model,
+        "document_sha256": hashlib.sha256(document_content.encode()).hexdigest(),
+        "num_passages": len(passages),
+    }
+    saved = _load_checkpoint(checkpoint_file, checkpoint_key)
+    if saved is not None:
+        start_idx = saved["next_passage"]
+        running_summary = saved["running_summary"]
+        all_comments = [_comment_from_dict(c) for c in saved["comments"]]
+        skipped = saved.get("skipped", 0)
+        result.raw_responses = saved.get("raw_responses", [])
+        result.total_prompt_tokens = saved.get("total_prompt_tokens", 0)
+        result.total_completion_tokens = saved.get("total_completion_tokens", 0)
+        print(f"  Resuming from checkpoint: {start_idx}/{len(passages)} passages "
+              f"already done, {len(all_comments)} comments restored")
+
+    def save_progress(next_passage: int) -> None:
+        _save_checkpoint(checkpoint_file, {
+            **checkpoint_key,
+            "next_passage": next_passage,
+            "running_summary": running_summary,
+            "comments": [c.to_dict() for c in all_comments],
+            "skipped": skipped,
+            "raw_responses": result.raw_responses,
+            "total_prompt_tokens": result.total_prompt_tokens,
+            "total_completion_tokens": result.total_completion_tokens,
+        })
+
+    for idx in range(start_idx, len(passages)):
         _, passage_text = passages[idx]
 
         # Step 0: Optional pre-filter
@@ -255,6 +350,7 @@ def review_progressive(
                     reasoning_effort=reasoning_effort,
                     max_summary_tokens=max_summary_tokens,
                 )
+                save_progress(idx + 1)
                 continue
 
         # Build context: running summary + window
@@ -308,6 +404,7 @@ def review_progressive(
             reasoning_effort=reasoning_effort,
             max_summary_tokens=max_summary_tokens,
         )
+        save_progress(idx + 1)
 
     if skip_nontechnical:
         print(f"  Skipped {skipped}/{len(passages)} non-technical passages")
@@ -334,5 +431,8 @@ def review_progressive(
     full_result = copy.deepcopy(result)
     full_result.method = "progressive_full"
     full_result.comments = all_comments
+
+    # Run succeeded — the checkpoint has served its purpose.
+    checkpoint_file.unlink(missing_ok=True)
 
     return result, full_result

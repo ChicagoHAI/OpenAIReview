@@ -47,7 +47,7 @@ def chunk_text(text: str, max_tokens: int = 6000, overlap_tokens: int = 200) -> 
             i += chars_per_chunk - overlap_chars
         return chunks
 
-    tokens = enc.encode(text)
+    tokens = enc.encode(text, disallowed_special=())
     chunks = []
     i = 0
     while i < len(tokens):

@@ -53,6 +53,13 @@ def test_chunk_text_short():
     assert chunks[0] == text
 
 
+def test_chunk_text_preserves_literal_special_token():
+    text = "A tokenizer may emit <|endoftext|> as a marker. " * 4
+    chunks = chunk_text(text, max_tokens=12, overlap_tokens=0)
+    assert len(chunks) > 1
+    assert "".join(chunks) == text
+
+
 def test_chunk_text_splits_long():
     text = "word " * 5000
     chunks = chunk_text(text, max_tokens=500, overlap_tokens=50)

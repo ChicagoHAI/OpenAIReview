@@ -2,10 +2,12 @@
 description: >
   Deep-review an academic paper using parallel sub-agents for section-level scrutiny.
   Produces tiered findings (major/moderate/minor) and saves viz-compatible results.
-  Usage: /openaireview <path-or-arxiv-url>
+  Usage: /openaireview <path-or-arxiv-url> [--revision-loop]
   TRIGGER when: user provides a paper path or URL and asks for a deep or thorough review.
   DO NOT TRIGGER when: user is asking about code, general questions, or non-paper documents.
 ---
+
+Only when the user explicitly requests `--revision-loop`, read `references/revision_loop.md` alongside this file and follow that workflow. This is a skill instruction, not a flag for the Python review CLI. Otherwise use the standard single review below.
 
 Review the academic paper provided in the user's message using a multi-agent architecture for comprehensive section-level coverage. Follow every step below in order.
 

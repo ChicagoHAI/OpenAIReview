@@ -283,6 +283,12 @@ def parse_input(source_type: str, input_path: str, slug: str) -> tuple[str, str]
 
     # ---- Plain text / TeX / Markdown -----------------------------------------
     text = Path(input_path).read_text(errors="replace")
+    # Match the CLI for Markdown produced by `openaireview extract`.
+    if (_HAS_RPARSERS and text.startswith("---\n")
+            and Path(input_path).suffix.lower() in (".md", ".markdown", ".txt")):
+        title, body, was_ocr = _rparsers.parse_document(input_path)
+        if was_ocr:
+            return title, body
     m = re.search(r"^#\s+(.+)", text, re.MULTILINE)
     title = m.group(1).strip() if m else text.split("\n")[0].strip()
     return title, text

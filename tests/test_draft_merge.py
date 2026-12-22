@@ -7,7 +7,7 @@ import pytest
 
 from reviewer import cli
 from reviewer.models import Comment, ReviewResult
-from reviewer.skill.scripts import save_viz_json
+from reviewer.skill.scripts import prepare_workspace, save_viz_json
 
 OLD = "The pilot used a single cohort."
 NEW = "Method description. " * 8 + "\n\n" + "We used two independent cohorts. " * 5
@@ -134,3 +134,36 @@ def test_skill_checks_destination_before_findings_and_rechecks_at_save(tmp_path,
     with pytest.raises(SystemExit):
         save_viz_json.main()
     assert chosen.read_text() == other
+
+
+@pytest.mark.parametrize("cli_first", [True, False])
+def test_skill_and_cli_share_ocr_draft(tmp_path, monkeypatch, cli_first):
+    src = tmp_path / "extracted.md"
+    src.write_text('---\ntitle: "Toy"\nocr_engine: "fixture"\n---\n\n' + NEW)
+    monkeypatch.setattr(sys, "argv", ["prepare", str(src), "--slug", "paper",
+                                      "--output-dir", str(tmp_path)])
+    prepare_workspace.main()
+    workspace = tmp_path / "paper_review"
+    quote = "two independent cohorts"
+    (workspace / "final_issues.json").write_text(json.dumps([{"quote": quote}]))
+
+    def run_cli():
+        monkeypatch.setattr(sys, "argv", ["openaireview", "review", str(src), "--name", "paper",
+                                         "--method", "zero_shot", "--output-dir", str(tmp_path)])
+        result = ReviewResult("zero_shot", "paper", [Comment("Test", quote, "", "technical", 1)])
+        with patch("reviewer.method_zero_shot.review_zero_shot", return_value=result):
+            cli.main()
+
+    def run_skill():
+        monkeypatch.setattr(sys, "argv", ["save", str(workspace), "--output-dir", str(tmp_path)])
+        save_viz_json.main()
+
+    for writer in ((run_cli, run_skill) if cli_first else (run_skill, run_cli)):
+        writer()
+
+    data = json.loads((tmp_path / "paper.json").read_text())
+    assert len(data["methods"]) == 2
+    assert data["paragraphs"][-1] == {"index": 2, "text": cli.OCR_DISCLAIMER}
+    for method in data["methods"].values():
+        assert method["comments"][0]["paragraph_index"] == 1
+        assert quote in data["paragraphs"][1]["text"]

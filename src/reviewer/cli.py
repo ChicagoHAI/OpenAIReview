@@ -8,6 +8,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from .utils import OCR_DISCLAIMER, load_matching_result, split_into_paragraphs
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -17,7 +19,6 @@ except ImportError:
 
 DEFAULT_MODEL = os.environ.get("MODEL", "anthropic/claude-opus-5.5")
 _BENCHMARKS_DIR = Path(__file__).parent.parent.parent / "benchmarks"
-OCR_DISCLAIMER = "This document was extracted by OCR engine and could contain mistakes."
 
 def slugify(name: str) -> str:
     """Convert a name to a URL-friendly slug."""
@@ -45,7 +46,6 @@ def cmd_review(args: argparse.Namespace) -> None:
     from .method_local import review_local
     from .method_zero_shot import review_zero_shot
     from .parsers import is_url, parse_document
-    from .utils import load_matching_result, split_into_paragraphs
 
     # Set provider env var early so client.get_client() picks it up
     provider = getattr(args, "provider", None)

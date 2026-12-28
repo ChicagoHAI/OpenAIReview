@@ -13,7 +13,7 @@
 - `parsers.py` — Document parsers (PDF, DOCX, TEX, TXT/MD) returning `(title, full_text)`.
 - `serve.py` — Local HTTP server for review visualization.
 - `models.py` — `Comment` (with `paragraph_index`) and `ReviewResult` dataclasses.
-- `client.py` — Multi-provider LLM client (OpenRouter, OpenAI, Anthropic, Gemini, Mistral). Auto-detects from API keys or explicit `--provider` / `REVIEW_PROVIDER`.
+- `client.py` — Multi-provider LLM client (OpenRouter, TrustedRouter, OpenAI, Anthropic, Gemini, Mistral). Auto-detects from API keys or explicit `--provider` / `REVIEW_PROVIDER`.
 - `utils.py` — `count_tokens`, `chunk_text`, `parse_comments_from_response`, `locate_comment_in_document`, `assign_paragraph_indices`.
 - `method_zero_shot.py` — single-prompt review; chunks paper if > 100K tokens.
 - `method_local.py` — deep-checks each chunk with surrounding window context.
@@ -30,11 +30,12 @@ openaireview serve --results-dir ./review_results --port 8080
 ```
 
 ### Provider routing (`client.py`)
-Five providers supported, all via OpenAI-compatible endpoints (no extra SDKs needed for chat):
+Six providers supported, all via OpenAI-compatible endpoints (no extra SDKs needed for chat):
 
 | Provider | Env var | Base URL | Model prefix stripped |
 |----------|---------|----------|----------------------|
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter.ai/api/v1` | (none — passes model as-is) |
+| TrustedRouter | `TRUSTEDROUTER_API_KEY` | `api.trustedrouter.com/v1` | (none — passes model as-is) |
 | OpenAI | `OPENAI_API_KEY` | (default) | (none) |
 | Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com/v1/` | `anthropic/` |
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com/v1beta/openai/` | `google/` |
@@ -44,10 +45,11 @@ Five providers supported, all via OpenAI-compatible endpoints (no extra SDKs nee
 1. `--provider` CLI flag (explicit)
 2. `REVIEW_PROVIDER` env var (persistent config in `.env`)
 3. Model-prefix match: `anthropic/claude-*` → Anthropic API if key available
-4. Fallback: first available key in priority order (openrouter > openai > anthropic > gemini > mistral)
+4. Fallback: first available key in priority order (openrouter > trustedrouter > openai > anthropic > gemini > mistral)
 
 **Reasoning tokens** are provider-specific:
 - OpenRouter: `extra_body.reasoning.max_tokens`
+- TrustedRouter: `reasoning_effort` string
 - Anthropic: `extra_body.thinking` (budget_tokens)
 - OpenAI: `reasoning_effort` string
 - Gemini: `extra_body.thinking` (budget_tokens)

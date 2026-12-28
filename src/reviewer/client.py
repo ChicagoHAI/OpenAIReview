@@ -1,4 +1,4 @@
-"""API client with support for OpenRouter, OpenAI, Anthropic, Gemini, and Mistral."""
+"""API client with support for OpenRouter, TrustedRouter, OpenAI, Anthropic, Gemini, and Mistral."""
 
 import os
 import re
@@ -16,6 +16,7 @@ except ImportError:
 # Provider configs: (env_var, base_url or None for default, model_prefix_to_strip)
 PROVIDERS = {
     "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", None),
+    "trustedrouter": ("TRUSTEDROUTER_API_KEY", "https://api.trustedrouter.com/v1", None),
     "openai": ("OPENAI_API_KEY", None, None),
     "anthropic": ("ANTHROPIC_API_KEY", "https://api.anthropic.com/v1/", "anthropic/"),
     "gemini": ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai/", "google/"),
@@ -23,7 +24,12 @@ PROVIDERS = {
 }
 
 # Auto-detection priority order
-PROVIDER_PRIORITY = ["openrouter", "openai", "anthropic", "gemini", "mistral"]
+PROVIDER_PRIORITY = ["openrouter", "trustedrouter", "openai", "anthropic", "gemini", "mistral"]
+
+# Extra request headers, sent to that provider only
+PROVIDER_HEADERS = {
+    "trustedrouter": {"X-Title": "OpenAIReview"},
+}
 
 # Model prefix → native provider mapping (for smart auto-detection)
 MODEL_VENDOR_TO_PROVIDER = {
@@ -41,7 +47,7 @@ def _make_client(name: str) -> tuple[OpenAI, str, str | None]:
     """Build an OpenAI client for a known, available provider."""
     env_var, base_url, prefix = PROVIDERS[name]
     api_key = os.environ.get(env_var)
-    kwargs = {"api_key": api_key}
+    kwargs = {"api_key": api_key, "default_headers": PROVIDER_HEADERS.get(name)}
     # OPENAI_BASE_URL overrides default for OpenAI (e.g. EU endpoint, Azure)
     if name == "openai" and os.environ.get("OPENAI_BASE_URL"):
         kwargs["base_url"] = os.environ["OPENAI_BASE_URL"]
@@ -88,7 +94,7 @@ def get_client(provider: str | None = None, model: str | None = None) -> tuple[O
                 file=sys.stderr,
             )
             sys.exit(1)
-        kwargs = {"api_key": api_key}
+        kwargs = {"api_key": api_key, "default_headers": PROVIDER_HEADERS.get(requested)}
         if base_url:
             kwargs["base_url"] = base_url
         display = requested.replace("_", " ").title()
@@ -118,6 +124,7 @@ def get_client(provider: str | None = None, model: str | None = None) -> tuple[O
         "Error: No API key found.\n\n"
         "Set one of the following environment variables:\n"
         "  export OPENROUTER_API_KEY=...   # OpenRouter (supports all models)\n"
+        "  export TRUSTEDROUTER_API_KEY=...  # TrustedRouter (models from many vendors)\n"
         "  export OPENAI_API_KEY=...       # OpenAI native\n"
         "  export ANTHROPIC_API_KEY=...    # Anthropic native\n"
         "  export GEMINI_API_KEY=...       # Google Gemini native\n"
@@ -163,6 +170,11 @@ def _apply_reasoning(
     """Add provider-specific reasoning/thinking parameters to the API call."""
     ratio = REASONING_EFFORT_RATIO.get(reasoning_effort, 0.5)
     budget = max(int(max_tokens * ratio), 1024)
+
+    if provider == "trustedrouter":
+        # Takes an effort level for every model, including adaptive-only Claude.
+        kwargs["reasoning_effort"] = reasoning_effort
+        return
 
     if _is_adaptive_only_claude(model):
         # These models take an effort level, not a token budget.
@@ -247,7 +259,11 @@ def chat(
                     _apply_reasoning(
                         kwargs, resolved_provider, reasoning_effort, current_max_tokens, api_model
                     )
-                    if resolved_provider == "anthropic" and "thinking" in kwargs.get("extra_body", {}):
+                    if (
+                        resolved_provider == "anthropic" and "thinking" in kwargs.get("extra_body", {})
+                    ) or (
+                        resolved_provider == "trustedrouter" and api_model.startswith("anthropic/")
+                    ):
                         # Anthropic rejects extended thinking combined with a
                         # temperature other than 1, so leave it at the default.
                         kwargs.pop("temperature", None)

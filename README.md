@@ -34,7 +34,7 @@ uv venv && uv pip install -e .
 - `--max-pages` and `--max-tokens` to limit input size and save OCR cost
 - Mistral OCR and DeepSeek OCR as optional PDF engines (`pip install "openaireview[mistral]"`)
 - `openaireview extract` subcommand for two-stage OCR + review workflow
-- Multi-provider routing: OpenRouter, OpenAI, Anthropic, Gemini, Mistral (`--provider`)
+- Multi-provider routing: OpenRouter, TrustedRouter, OpenAI, Anthropic, Gemini, Mistral (`--provider`)
 - Table and figure extraction from arXiv HTML (tables as markdown)
 - pymupdf4llm + GNN layout as default PDF fallback (replaces raw PyMuPDF)
 - Mobile-responsive visualization UI
@@ -67,6 +67,8 @@ First, set an API key for any supported provider:
 
 ```bash
 export OPENROUTER_API_KEY=your_key_here   # OpenRouter (supports all models)
+# or
+export TRUSTEDROUTER_API_KEY=your_key_here  # TrustedRouter (models from many vendors)
 # or
 export OPENAI_API_KEY=your_key_here       # OpenAI native
 # or
@@ -103,7 +105,7 @@ Review an academic paper for technical and logical issues. Accepts a local file 
 |---|---|---|
 | `--method` | `progressive` | Review method: `zero_shot`, `local`, `progressive`, `progressive_full` |
 | `--model` | `anthropic/claude-opus-5.5` | Model to use |
-| `--provider` | (auto) | LLM provider: `openrouter`, `openai`, `anthropic`, `gemini`, `mistral` |
+| `--provider` | (auto) | LLM provider: `openrouter`, `trustedrouter`, `openai`, `anthropic`, `gemini`, `mistral` |
 | `--reasoning-effort` | (adaptive) | Reasoning effort: `none`, `low`, `medium`, `high` |
 | `--ocr` | (auto) | PDF OCR engine: `mistral`, `deepseek`, `marker`, `pymupdf` |
 | `--max-pages` | (all) | Only process first N pages of a PDF (saves OCR cost) |
@@ -175,6 +177,7 @@ Install the `/openaireview` Claude Code skill (see [Claude Code Skill](#claude-c
 | Variable | Default | Description |
 |---|---|---|
 | `OPENROUTER_API_KEY` | | OpenRouter API key (supports all models) |
+| `TRUSTEDROUTER_API_KEY` | | TrustedRouter API key ([create one](https://trustedrouter.com/console/api-keys?utm_source=openaireview)) |
 | `OPENAI_API_KEY` | | OpenAI native API key |
 | `ANTHROPIC_API_KEY` | | Anthropic native API key |
 | `GEMINI_API_KEY` | | Google Gemini native API key |
@@ -182,11 +185,11 @@ Install the `/openaireview` Claude Code skill (see [Claude Code Skill](#claude-c
 | `MODEL` | `anthropic/claude-opus-5.5` | Default model |
 | `REVIEW_PROVIDER` | (auto) | Force a specific LLM provider |
 
-Set one API key. The provider is auto-detected from whichever key is set (priority: OpenRouter > OpenAI > Anthropic > Gemini > Mistral). See `.env.example` for a template.
+Set one API key. The provider is auto-detected from whichever key is set (priority: OpenRouter > TrustedRouter > OpenAI > Anthropic > Gemini > Mistral). See `.env.example` for a template.
 
 ## Supported Models & Pricing
 
-All models available on [OpenRouter](https://openrouter.ai) are supported — use any model ID via `--model`. The following models have built-in pricing for accurate cost tracking in the visualization:
+All models available on [OpenRouter](https://openrouter.ai) are supported — use any model ID via `--model`. With a TrustedRouter key, use an ID from its [live model list](https://api.trustedrouter.com/v1/models). The following models have built-in pricing for accurate cost tracking in the visualization:
 
 | Vendor | Model | Input ($/1M tokens) | Output ($/1M tokens) |
 |---|---|---|---|

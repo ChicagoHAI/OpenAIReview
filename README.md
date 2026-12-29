@@ -34,7 +34,7 @@ uv venv && uv pip install -e .
 - `--max-pages` and `--max-tokens` to limit input size and save OCR cost
 - Mistral OCR and DeepSeek OCR as optional PDF engines (`pip install "openaireview[mistral]"`)
 - `openaireview extract` subcommand for two-stage OCR + review workflow
-- Multi-provider routing: OpenRouter, OpenAI, Anthropic, Gemini, Mistral (`--provider`)
+- Multi-provider routing: OpenRouter, OpenAI, Anthropic, Gemini, Mistral, or local models via Ollama / LM Studio (`--provider`)
 - Table and figure extraction from arXiv HTML (tables as markdown)
 - pymupdf4llm + GNN layout as default PDF fallback (replaces raw PyMuPDF)
 - Mobile-responsive visualization UI
@@ -93,6 +93,20 @@ openaireview serve
 # Open http://localhost:8080
 ```
 
+### Local models (Ollama, LM Studio)
+
+No API key is needed. Start your local server, then pass the provider and a model it serves:
+
+```bash
+openaireview review paper.md --provider ollama --model qwen3:8b
+openaireview review paper.md --provider lmstudio --model openai/gpt-oss-20b
+```
+
+- Local providers are never auto-detected; select them with `--provider` or `REVIEW_PROVIDER`.
+- To use another address, set `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) or `LMSTUDIO_BASE_URL` (default `http://localhost:1234/v1`).
+- Give the model a large enough context window, or the server may cut off or reject long prompts. For Ollama, set `OLLAMA_CONTEXT_LENGTH` when starting the server.
+- PDF parsing is separate from the review model. If `MISTRAL_API_KEY` is set, PDFs may be sent to Mistral for OCR; pass `--ocr pymupdf` to keep parsing local.
+
 ## CLI Reference
 
 ### `openaireview review <file_or_url>`
@@ -103,7 +117,7 @@ Review an academic paper for technical and logical issues. Accepts a local file 
 |---|---|---|
 | `--method` | `progressive` | Review method: `zero_shot`, `local`, `progressive`, `progressive_full` |
 | `--model` | `anthropic/claude-opus-5.5` | Model to use |
-| `--provider` | (auto) | LLM provider: `openrouter`, `openai`, `anthropic`, `gemini`, `mistral` |
+| `--provider` | (auto) | LLM provider: `openrouter`, `openai`, `anthropic`, `gemini`, `mistral`, `ollama`, `lmstudio` |
 | `--reasoning-effort` | (adaptive) | Reasoning effort: `none`, `low`, `medium`, `high` |
 | `--ocr` | (auto) | PDF OCR engine: `mistral`, `deepseek`, `marker`, `pymupdf` |
 | `--max-pages` | (all) | Only process first N pages of a PDF (saves OCR cost) |

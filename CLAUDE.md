@@ -39,6 +39,10 @@ Five providers supported, all via OpenAI-compatible endpoints (no extra SDKs nee
 | Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com/v1/` | `anthropic/` |
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com/v1beta/openai/` | `google/` |
 | Mistral | `MISTRAL_API_KEY` | `api.mistral.ai/v1` | `mistralai/` |
+| Ollama | (none) | `OLLAMA_BASE_URL` or `localhost:11434/v1` | (none) |
+| LM Studio | (none) | `LMSTUDIO_BASE_URL` or `localhost:1234/v1` | (none) |
+
+Local providers (Ollama, LM Studio) are explicit-only: never auto-detected.
 
 **Resolution order** (4 tiers):
 1. `--provider` CLI flag (explicit)
@@ -49,7 +53,7 @@ Five providers supported, all via OpenAI-compatible endpoints (no extra SDKs nee
 **Reasoning tokens** are provider-specific:
 - OpenRouter: `extra_body.reasoning.max_tokens`
 - Anthropic: `extra_body.thinking` (budget_tokens)
-- OpenAI: `reasoning_effort` string
+- OpenAI, Ollama, LM Studio: `reasoning_effort` string
 - Gemini: `extra_body.thinking` (budget_tokens)
 - Mistral: not supported
 

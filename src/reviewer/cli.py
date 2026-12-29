@@ -14,7 +14,8 @@ except ImportError:
     pass
 
 
-DEFAULT_MODEL = os.environ.get("MODEL", "anthropic/claude-opus-5.5")
+BUILTIN_MODEL = "anthropic/claude-opus-5.5"
+DEFAULT_MODEL = os.environ.get("MODEL", BUILTIN_MODEL)
 _BENCHMARKS_DIR = Path(__file__).parent.parent.parent / "benchmarks"
 OCR_DISCLAIMER = "This document was extracted by OCR engine and could contain mistakes."
 
@@ -50,6 +51,17 @@ def cmd_review(args: argparse.Namespace) -> None:
     provider = getattr(args, "provider", None)
     if provider:
         os.environ["REVIEW_PROVIDER"] = provider
+
+    from .client import check_local_server, is_local_provider
+    if is_local_provider():
+        if args.model == BUILTIN_MODEL:
+            print(
+                "Error: local providers need --model (or MODEL) set to a model on your server "
+                "(e.g. --model qwen3:8b).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        check_local_server()
 
     source = args.file
     ocr = getattr(args, "ocr", None)
@@ -199,9 +211,10 @@ def _build_paper_json(
     if model_short:
         label = f"{label} ({model_short})"
 
-    # Compute cost
+    # Compute cost (local models are free to run)
+    from .client import is_local_provider
     from .evaluate import compute_cost
-    cost_usd = compute_cost(result)
+    cost_usd = 0.0 if is_local_provider() else compute_cost(result)
 
     method_data = {
         "label": label,
@@ -547,7 +560,8 @@ def main() -> None:
     )
     review_parser.add_argument(
         "--provider",
-        choices=["openrouter", "openai", "anthropic", "gemini", "mistral"],
+        choices=["openrouter", "openai", "anthropic", "gemini", "mistral",
+                 "ollama", "lmstudio"],
         default=None,
         help="LLM provider (default: auto-detect from API keys, or REVIEW_PROVIDER env var)",
     )

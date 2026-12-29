@@ -1,11 +1,13 @@
-"""API client with support for OpenRouter, OpenAI, Anthropic, Gemini, and Mistral."""
+"""API client with support for OpenRouter, OpenAI, Anthropic, Gemini, Mistral, and local servers."""
 
 import os
 import re
 import sys
 import time
 
-from openai import OpenAI
+from openai import APIConnectionError, OpenAI
+
+from .utils import count_tokens
 
 try:
     from dotenv import load_dotenv
@@ -22,6 +24,16 @@ PROVIDERS = {
     "mistral": ("MISTRAL_API_KEY", "https://api.mistral.ai/v1", "mistralai/"),
 }
 
+# Local OpenAI-compatible servers: (base_url_env_var, default_base_url).
+# These need no API key and are never auto-detected, only chosen explicitly.
+LOCAL_PROVIDERS = {
+    "ollama": ("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+    "lmstudio": ("LMSTUDIO_BASE_URL", "http://localhost:1234/v1"),
+}
+
+# Local generation can be slow, so allow more than the SDK's 10-minute default.
+LOCAL_TIMEOUT_SECONDS = 3600
+
 # Auto-detection priority order
 PROVIDER_PRIORITY = ["openrouter", "openai", "anthropic", "gemini", "mistral"]
 
@@ -35,6 +47,12 @@ MODEL_VENDOR_TO_PROVIDER = {
 
 
 _provider_announced = False
+
+
+def is_local_provider(provider: str | None = None) -> bool:
+    """True if `provider` (or REVIEW_PROVIDER when not given) is a local server."""
+    name = provider or os.environ.get("REVIEW_PROVIDER") or ""
+    return name.lower().strip() in LOCAL_PROVIDERS
 
 
 def _make_client(name: str) -> tuple[OpenAI, str, str | None]:
@@ -72,10 +90,17 @@ def get_client(provider: str | None = None, model: str | None = None) -> tuple[O
     requested = provider or os.environ.get("REVIEW_PROVIDER")
     if requested:
         requested = requested.lower().strip()
+        if requested in LOCAL_PROVIDERS:
+            url_var, default_url = LOCAL_PROVIDERS[requested]
+            base_url = os.environ.get(url_var) or default_url
+            _announce(f"Using local {requested} server at {base_url}")
+            # The SDK requires a non-empty key; local servers ignore it.
+            client = OpenAI(api_key=requested, base_url=base_url, timeout=LOCAL_TIMEOUT_SECONDS)
+            return client, requested, None
         if requested not in PROVIDERS:
             print(
                 f"Error: Unknown provider '{requested}'.\n"
-                f"Available: {', '.join(PROVIDERS.keys())}",
+                f"Available: {', '.join([*PROVIDERS, *LOCAL_PROVIDERS])}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -129,6 +154,43 @@ def get_client(provider: str | None = None, model: str | None = None) -> tuple[O
     sys.exit(1)
 
 
+# Local servers may silently drop part of a prompt that exceeds the context
+# window. Token counts differ between tokenizers, so only flag a large gap.
+TRUNCATION_RATIO = 0.7
+
+_truncation_warned = False
+
+
+def _warn_if_truncated(messages: list[dict], prompt_tokens: int) -> None:
+    """Warn once if a local server read far fewer tokens than were sent."""
+    global _truncation_warned
+    if _truncation_warned or not prompt_tokens:
+        return
+    sent = sum(count_tokens(m["content"]) for m in messages)
+    if prompt_tokens < TRUNCATION_RATIO * sent:
+        _truncation_warned = True
+        print(
+            f"  WARNING: the model read only {prompt_tokens} of about {sent} prompt tokens, "
+            f"so this review is incomplete. Increase the server's context window or use a "
+            f"shorter paper.",
+            file=sys.stderr,
+        )
+
+
+def check_local_server() -> None:
+    """Exit with a clear message if the selected local server is not reachable."""
+    client, name, _ = get_client()
+    try:
+        client.with_options(timeout=5, max_retries=0).models.list()
+    except APIConnectionError:
+        print(
+            f"Error: could not reach {name} at {client.base_url}. Is it running?\n"
+            f"Set {LOCAL_PROVIDERS[name][0]} if it uses a different address.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 REASONING_EFFORT_RATIO = {
     "none": 0,
     "low": 0.1,
@@ -176,8 +238,8 @@ def _apply_reasoning(
         kwargs["extra_body"] = {"reasoning": {"max_tokens": budget}}
     elif provider == "anthropic":
         kwargs["extra_body"] = {"thinking": {"type": "enabled", "budget_tokens": budget}}
-    elif provider == "openai":
-        # OpenAI uses reasoning_effort directly as a string
+    elif provider == "openai" or provider in LOCAL_PROVIDERS:
+        # OpenAI (and local servers) use reasoning_effort directly as a string
         kwargs["reasoning_effort"] = reasoning_effort
     elif provider == "gemini":
         kwargs["extra_body"] = {"thinking": {"type": "enabled", "budget_tokens": budget}}
@@ -258,6 +320,9 @@ def chat(
                     "model": model,
                 }
                 content = resp.choices[0].message.content or ""
+
+                if resolved_provider in LOCAL_PROVIDERS:
+                    _warn_if_truncated(messages, usage["prompt_tokens"])
 
                 # Accumulate tokens across retries
                 total_usage["prompt_tokens"] += usage["prompt_tokens"]

@@ -5,7 +5,7 @@ from datetime import date
 from .client import chat
 from .models import ReviewResult
 from .prompts import DEEP_CHECK_PROMPT, OCR_CAVEAT, OVERALL_FEEDBACK_PROMPT
-from .utils import count_tokens, locate_comments_in_window, parse_comments_from_response
+from .utils import build_window_context, locate_comments_in_window, parse_comments_from_response
 
 
 def split_into_paragraphs(text: str, min_chars: int = 100) -> list[str]:
@@ -55,28 +55,6 @@ def merge_into_chunks(
     return chunks
 
 
-def get_chunk_window_context(
-    chunks: list[tuple[list[int], str]],
-    chunk_idx: int,
-    window: int = 3,
-    max_tokens: int = 6000,
-) -> str:
-    """Get surrounding passages as context (asymmetric: more before, less after)."""
-    before = window + 2
-    after = max(1, window - 1)
-    start = max(0, chunk_idx - before)
-    end = min(len(chunks), chunk_idx + after + 1)
-    context_parts = []
-    for i in range(start, end):
-        _, text = chunks[i]
-        marker = ">>> " if i == chunk_idx else "    "
-        context_parts.append(f"{marker}[section {i}] {text}")
-    context = "\n\n".join(context_parts)
-    if count_tokens(context) > max_tokens:
-        context = context[: max_tokens * 4]
-    return context
-
-
 def review_local(
     paper_slug: str,
     document_content: str,
@@ -100,7 +78,7 @@ def review_local(
 
     for chunk_idx in range(len(chunks)):
         para_indices, chunk_text = chunks[chunk_idx]
-        context = get_chunk_window_context(chunks, chunk_idx, window=window_size)
+        context = build_window_context(chunks, chunk_idx, window=window_size)
 
         ocr_caveat = OCR_CAVEAT if ocr else ""
         prompt = DEEP_CHECK_PROMPT.format(context=context, passage=chunk_text, current_date=date.today().isoformat(), ocr_caveat=ocr_caveat)

@@ -21,7 +21,12 @@ from .prompts import (
     SUMMARY_UPDATE_PROMPT,
     TECHNICAL_FILTER_PROMPT,
 )
-from .utils import count_tokens, locate_comments_in_window, parse_comments_from_response
+from .utils import (
+    build_window_context,
+    count_tokens,
+    locate_comments_in_window,
+    parse_comments_from_response,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -78,28 +83,6 @@ def merge_into_passages(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def get_window_context(
-    passages: list[tuple[list[int], str]],
-    passage_idx: int,
-    window: int = 3,
-    max_tokens: int = 6000,
-) -> str:
-    """Get surrounding passages as context (asymmetric: more before, less after)."""
-    before = window + 2  # e.g. window=3 → 5 before
-    after = max(1, window - 1)  # e.g. window=3 → 2 after
-    start = max(0, passage_idx - before)
-    end = min(len(passages), passage_idx + after + 1)
-    context_parts = []
-    for i in range(start, end):
-        _, text = passages[i]
-        marker = ">>> " if i == passage_idx else "    "
-        context_parts.append(f"{marker}[section {i}] {text}")
-    context = "\n\n".join(context_parts)
-    if count_tokens(context) > max_tokens:
-        context = context[: max_tokens * 4]
-    return context
-
 
 def update_running_summary(
     current_summary: str,
@@ -258,7 +241,7 @@ def review_progressive(
                 continue
 
         # Build context: running summary + window
-        window_context = get_window_context(passages, idx, window=window_size)
+        window_context = build_window_context(passages, idx, window=window_size)
         if running_summary:
             context = (
                 f"PAPER SUMMARY (key definitions, equations, and claims so far):\n"

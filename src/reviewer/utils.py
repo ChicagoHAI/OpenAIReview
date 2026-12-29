@@ -148,6 +148,48 @@ def locate_comment_in_document(
     return best_idx if best_score >= threshold else None
 
 
+def build_window_context(
+    sections: list[tuple[list[int], str]],
+    idx: int,
+    window: int = 3,
+    max_tokens: int = 6000,
+) -> str:
+    """Join the sections around `idx` as context (asymmetric: more before, less after).
+
+    When over budget, the current section is kept first, then its neighbours from
+    nearest to farthest. The last one that only partly fits keeps the end closest
+    to the current section.
+    """
+    before = window + 2  # e.g. window=3 → 5 before
+    after = max(1, window - 1)  # e.g. window=3 → 2 after
+    start = max(0, idx - before)
+    end = min(len(sections), idx + after + 1)
+    parts = {
+        i: f"{'>>> ' if i == idx else '    '}[section {i}] {sections[i][1]}"
+        for i in range(start, end)
+    }
+    context = "\n\n".join(parts.values())
+    if count_tokens(context) <= max_tokens:
+        return context
+
+    room = max_tokens * 4  # approximate characters
+    kept: dict[int, str] = {}
+    # Nearest first; on a tie, the earlier section wins
+    for i in sorted(parts, key=lambda i: (abs(i - idx), i)):
+        if len(parts[i]) > room:
+            if i < idx:
+                label = f"    [section {i}] ..."
+                tail = room - len(label)
+                if tail > 0:
+                    kept[i] = label + parts[i][-tail:]
+            elif room > 0:
+                kept[i] = parts[i][:room]
+            break
+        kept[i] = parts[i]
+        room -= len(parts[i]) + 2  # separator
+    return "\n\n".join(kept[i] for i in sorted(kept))
+
+
 def locate_comments_in_window(
     comments: list[Comment],
     chunk_idx: int,

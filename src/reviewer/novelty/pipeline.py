@@ -2,7 +2,7 @@
 
     submission ──► extract claims ──► search queries ──► arXiv / S2 / OpenAlex
                                                                │
-                         dedupe · drop self & post-dated work ◄┘
+                         drop self & post-dated work · dedupe ◄┘
                                           │
                      chunk (title+abstract, optional full text)
                                           │
@@ -20,23 +20,28 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
+import warnings
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
 
-from .ann import build_index
+from .ann import build_index, cached_index
 from .bm25 import BM25, STOPWORDS, tokenize
-from .chunking import chunk_document, extract_claims
+from .chunking import chunk_document, contribution_candidates, extract_claims
 from .embeddings import Embedder, get_embedder
 from .fusion import reciprocal_rank_fusion
 from .sources import (
-    arxiv_id_cutoff, dedupe_candidates, extract_arxiv_id, filter_candidates,
-    infer_cutoff, search_all,
+    ArxivSource, HttpClient, arxiv_id_cutoff, arxiv_id_from_doi, dedupe_candidates,
+    extract_arxiv_id, filter_candidates, infer_cutoff, search_all,
 )
 from .types import CandidatePaper, Chunk, ClaimAssessment, Hit, NoveltyReport
 
@@ -53,12 +58,17 @@ _GENERIC = STOPWORDS | {
 }
 
 
+def _default_model() -> str:
+    from ..cli import DEFAULT_MODEL
+    return os.environ.get("MODEL") or DEFAULT_MODEL
+
+
 @dataclass
 class NoveltyConfig:
     sources: list[str] = field(default_factory=lambda: ["arxiv", "semantic_scholar", "openalex"])
     per_query: int = 25
     max_queries: int = 8
-    llm_queries: bool = False
+    llm_queries: bool | None = None  # default: enabled when judging
     max_claims: int = 12
     before: str | None = None          # ISO date; ignore work published after this
     self_arxiv_id: str = ""
@@ -72,13 +82,18 @@ class NoveltyConfig:
     rrf_k: int = 60
     bm25_weight: float = 1.0
     dense_weight: float = 1.0
-    full_text: int = 0                  # fetch arXiv HTML full text for top-N papers
+    full_text: int = 0                  # fetch up to N successful arXiv full texts
     judge: bool = True
     judge_top: int = 3                  # excerpts shown to the judge per claim
-    model: str = "anthropic/claude-opus-4-6"
+    model: str = field(default_factory=_default_model)
+    judge_retries: int = 2  # additional attempts after the first call
     reasoning_effort: str | None = None
     cache_dir: str | None = "~/.cache/openaireview/novelty"
     corpus_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.llm_queries is None:
+            self.llm_queries = self.judge
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +142,7 @@ def llm_expand_queries(title: str, claims: list[Chunk], cfg: NoveltyConfig, n: i
         n=n, title=title, claims="\n".join(f"- {c.text.split(chr(10), 1)[-1][:500]}" for c in claims[:6]))
     text, usage = chat([{"role": "user", "content": prompt}], model=cfg.model,
                        max_tokens=1024, reasoning_effort=cfg.reasoning_effort)
-    m = re.search(r"\[.*\]", text, re.DOTALL)
+    m = re.search(r"\[.*\]", text or "", re.DOTALL)
     try:
         qs = [q.strip() for q in json.loads(m.group(0)) if isinstance(q, str) and q.strip()] if m else []
     except json.JSONDecodeError:
@@ -135,65 +150,152 @@ def llm_expand_queries(title: str, claims: list[Chunk], cfg: NoveltyConfig, n: i
     return qs[:n], usage
 
 
+def llm_extract_claims(title: str, content: str, cfg: NoveltyConfig):
+    """Select actual, source-grounded contributions before judging novelty."""
+    from ..client import chat
+    from ..prompts import NOVELTY_CLAIMS_PROMPT
+
+    candidates = contribution_candidates(content, title)
+    if not candidates:
+        return [], {"prompt_tokens": 0, "completion_tokens": 0}
+    prompt = NOVELTY_CLAIMS_PROMPT.format(
+        n=cfg.max_claims, title=title,
+        sentences="\n".join(f"[{i}] {c.text}" for i, c in enumerate(candidates, 1)))
+    usage_total = {"prompt_tokens": 0, "completion_tokens": 0}
+    for attempt in range(2):
+        try:
+            text, usage = chat([{"role": "user", "content": prompt}], model=cfg.model,
+                               max_tokens=1024, reasoning_effort=cfg.reasoning_effort)
+            for k in usage_total:
+                usage_total[k] += usage.get(k, 0)
+            m = re.search(r"\[.*\]", text or "", re.DOTALL)
+            ids = json.loads(m.group(0)) if m else None
+            if not isinstance(ids, list) or any(type(i) is not int or not 1 <= i <= len(candidates) for i in ids):
+                raise ValueError("expected a JSON array of valid candidate IDs")
+            return [candidates[i - 1] for i in dict.fromkeys(ids)][:cfg.max_claims], usage_total
+        except Exception as e:
+            if attempt == 1:
+                raise RuntimeError("LLM contribution extraction failed; no novelty score was produced") from e
+    raise AssertionError("unreachable")
+
+
 # ---------------------------------------------------------------------------
 # Persistent corpus (where ANN pays off)
 # ---------------------------------------------------------------------------
 
-class CorpusStore:
-    """Append-only local library of candidate papers, chunks and vectors.
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+        name = tmp.name
+    try:
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
-    Layout: ``papers.jsonl``, ``chunks.jsonl``, ``vectors.npy``, ``meta.json``.
-    Vectors are only reused when produced by the same embedder.
-    """
+
+def _read_jsonl(path: Path, cls):
+    return [cls(**json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _jsonl(items) -> bytes:
+    return ("\n".join(json.dumps(item, sort_keys=True, ensure_ascii=False) for item in items)
+            + "\n").encode()
+
+
+def _snapshot_hash(chunks: list[Chunk], vectors: np.ndarray) -> str:
+    h = hashlib.sha256(_jsonl(c.to_dict() for c in chunks))
+    h.update(str(vectors.shape).encode())
+    h.update(np.ascontiguousarray(vectors).tobytes())
+    return h.hexdigest()
+
+
+class CorpusStore:
+    """Persist source versions separately from the cutoff-specific index."""
+    SCHEMA = 2
 
     def __init__(self, path: str | Path, embedder_name: str):
         self.path = Path(path).expanduser()
         self.embedder_name = embedder_name
+        self.records: dict[tuple, CandidatePaper] = {}
         self.papers: dict[str, CandidatePaper] = {}
         self.chunks: list[Chunk] = []
         self.vectors: np.ndarray | None = None
+        self._passages: dict[str, np.ndarray] = {}
         self._load()
+
+    @staticmethod
+    def _record_key(p: CandidatePaper) -> tuple:
+        # An exact arXiv version is stable even if its metadata is corrected.
+        version = p.arxiv_version or (p.published, p.year)
+        return (tuple(sorted(p.sources)), p.paper_id, version)
+
+    def merge_records(self, papers: list[CandidatePaper]) -> list[CandidatePaper]:
+        for p in papers:
+            self.records[self._record_key(p)] = deepcopy(p)
+        return list(self.records.values())
 
     def _load(self) -> None:
         meta_f = self.path / "meta.json"
         if not meta_f.exists():
             return
-        meta = json.loads(meta_f.read_text())
-        for line in (self.path / "papers.jsonl").read_text().splitlines():
-            if line.strip():
-                p = CandidatePaper(**json.loads(line))
-                self.papers[p.paper_id] = p
-        self.chunks = [Chunk(**json.loads(l))
-                       for l in (self.path / "chunks.jsonl").read_text().splitlines() if l.strip()]
-        vec_f = self.path / "vectors.npy"
-        if meta.get("embedder") == self.embedder_name and vec_f.exists():
-            vecs = np.load(vec_f)
-            if vecs.shape[0] == len(self.chunks):
-                self.vectors = vecs
+        try:
+            meta = json.loads(meta_f.read_text())
+            if meta.get("schema") != self.SCHEMA:
+                warnings.warn("Legacy novelty corpus cannot guarantee evidence dates; rebuilding it.",
+                              RuntimeWarning)
+                return
+            self.merge_records(_read_jsonl(self.path / "records.jsonl", CandidatePaper))
+            self.papers = {p.paper_id: p for p in _read_jsonl(self.path / "papers.jsonl", CandidatePaper)}
+            self.chunks = _read_jsonl(self.path / "chunks.jsonl", Chunk)
+            vec_f = self.path / "vectors.npy"
+            if meta.get("embedder") == self.embedder_name and vec_f.exists():
+                vecs = np.load(vec_f, allow_pickle=False)
+                if (vecs.ndim == 2 and vecs.shape[0] == len(self.chunks)
+                        and _snapshot_hash(self.chunks, vecs) == meta.get("snapshot_hash")):
+                    self.vectors = vecs
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            warnings.warn(f"Cannot reuse novelty corpus snapshot; rebuilding vectors ({e}).", RuntimeWarning)
+            self.papers = {}
+            self.chunks = []
+            self.vectors = None
 
     def add(self, papers: list[CandidatePaper], chunks: list[Chunk], embedder: Embedder) -> None:
-        for p in papers:
-            self.papers.setdefault(p.paper_id, p)
-        known = {c.chunk_id for c in self.chunks}
-        new = [c for c in chunks if c.chunk_id not in known]
-        if self.vectors is None:
-            self.chunks.extend(new)
-            self.vectors = embedder.embed([c.text for c in self.chunks], kind="passage")
-        elif new:
-            self.chunks.extend(new)
-            self.vectors = np.vstack([self.vectors, embedder.embed([c.text for c in new], kind="passage")])
+        # Chunk IDs can stay the same when an abstract changes.
+        old = self._passages
+        if self.vectors is not None:
+            old.update((c.text, v) for c, v in zip(self.chunks, self.vectors))
+        missing = list(dict.fromkeys(c.text for c in chunks if c.text not in old))
+        if missing:
+            new = embedder.embed(missing, kind="passage")
+            if new.ndim != 2 or len(new) != len(missing):
+                raise ValueError("Embeddings do not align with corpus chunks")
+            if old and new.shape[1] != next(iter(old.values())).shape[0]:
+                old.clear()
+                missing = list(dict.fromkeys(c.text for c in chunks))
+                new = embedder.embed(missing, kind="passage")
+            old.update(zip(missing, new))
+        self.papers = {p.paper_id: deepcopy(p) for p in papers}
+        self.chunks = list(chunks)
+        self.vectors = (np.stack([old[c.text] for c in chunks]).astype(np.float32)
+                        if chunks else np.zeros((0, embedder.dim), dtype=np.float32))
 
     def save(self) -> None:
+        import io
+
         self.path.mkdir(parents=True, exist_ok=True)
-        (self.path / "papers.jsonl").write_text(
-            "\n".join(json.dumps(p.to_dict(include_text=False)) for p in self.papers.values()) + "\n")
-        (self.path / "chunks.jsonl").write_text(
-            "\n".join(json.dumps(c.to_dict()) for c in self.chunks) + "\n")
+        for name, papers in (("records", self.records.values()), ("papers", self.papers.values())):
+            _atomic_write(self.path / f"{name}.jsonl", _jsonl(p.to_dict(include_text=True) for p in papers))
+        _atomic_write(self.path / "chunks.jsonl", _jsonl(c.to_dict() for c in self.chunks))
+        digest = None
         if self.vectors is not None:
-            np.save(self.path / "vectors.npy", self.vectors)
-        (self.path / "meta.json").write_text(json.dumps(
-            {"embedder": self.embedder_name, "n_chunks": len(self.chunks),
-             "n_papers": len(self.papers)}, indent=2))
+            buf = io.BytesIO()
+            np.save(buf, self.vectors, allow_pickle=False)
+            _atomic_write(self.path / "vectors.npy", buf.getvalue())
+            digest = _snapshot_hash(self.chunks, self.vectors)
+        _atomic_write(self.path / "meta.json", json.dumps(
+            {"schema": self.SCHEMA, "embedder": self.embedder_name, "n_chunks": len(self.chunks),
+             "n_papers": len(self.papers), "snapshot_hash": digest}, indent=2).encode())
 
 
 # ---------------------------------------------------------------------------
@@ -201,14 +303,29 @@ class CorpusStore:
 # ---------------------------------------------------------------------------
 
 class HybridRetriever:
-    def __init__(self, chunks: list[Chunk], vectors: np.ndarray, cfg: NoveltyConfig):
+    def __init__(self, chunks: list[Chunk], vectors: np.ndarray, cfg: NoveltyConfig,
+                 cache_path: Path | None = None):
         self.chunks = chunks
         self.vectors = vectors
         self.cfg = cfg
-        self.bm25 = BM25.from_texts([c.text for c in chunks])
-        self.index = build_index(vectors, backend=cfg.ann, exact_threshold=cfg.exact_threshold)
+        if cache_path is None:
+            self.bm25 = BM25.from_texts([c.text for c in chunks])
+            self.index = build_index(vectors, backend=cfg.ann, exact_threshold=cfg.exact_threshold)
+            return
+        # Rebuild when the ordered chunks or vectors change.
+        digest = _snapshot_hash(chunks, vectors)
+        index_path = cache_path / "indexes" / ("v1-" + digest)
+        lexical = index_path / "bm25.json"
+        try:
+            self.bm25 = BM25.from_dict(json.loads(lexical.read_text()))
+            if self.bm25.n_docs != len(chunks):
+                raise ValueError("cached lexical index dimensions changed")
+        except (OSError, ValueError, TypeError, KeyError):
+            self.bm25 = BM25.from_texts([c.text for c in chunks])
+            _atomic_write(lexical, json.dumps(self.bm25.to_dict()).encode())
+        self.index = cached_index(vectors, cfg.ann, cfg.exact_threshold, index_path)
 
-    def search(self, query_text: str, query_vec: np.ndarray) -> tuple[list[Hit], float | None]:
+    def search(self, query_text: str, query_vec: np.ndarray, top_k: int | None = None) -> tuple[list[Hit], float | None]:
         cfg = self.cfg
         pool = min(cfg.pool, len(self.chunks))
         if pool == 0:
@@ -238,7 +355,7 @@ class HybridRetriever:
                 dense_score=float(self.vectors[doc] @ query_vec),  # exact cosine, even for BM25-only hits
                 bm25_score=bm25_score.get(doc), dense_rank=dense_rank.get(doc),
                 bm25_rank=bm25_rank.get(doc)))
-            if len(hits) >= cfg.top_k:
+            if len(hits) >= (cfg.top_k if top_k is None else top_k):
                 break
 
         z = None
@@ -262,7 +379,7 @@ def judge_claim(assessment: ClaimAssessment, papers: dict[str, CandidatePaper],
     evidence = []
     for i, h in enumerate(shown, 1):
         p = papers.get(h.chunk.doc_id)
-        meta = f"{p.title} ({p.year or 'n.d.'})" if p else h.chunk.doc_id
+        meta = _evidence_label(p, h.chunk) if p else h.chunk.doc_id
         evidence.append(f"[{i}] {meta}\n{h.chunk.text.split(chr(10), 1)[-1][:1500]}")
     prompt = NOVELTY_JUDGE_PROMPT.format(
         current_date=date.today().isoformat(),
@@ -271,6 +388,7 @@ def judge_claim(assessment: ClaimAssessment, papers: dict[str, CandidatePaper],
     text, usage = chat([{"role": "user", "content": prompt}], model=cfg.model,
                        max_tokens=2048, reasoning_effort=cfg.reasoning_effort)
     parsed = parse_judge_response(text)
+    assessment.evidence_chunk_id = None
     idx = parsed.get("evidence_index")
     if isinstance(idx, int) and 1 <= idx <= len(shown):
         assessment.evidence_chunk_id = shown[idx - 1].chunk.chunk_id
@@ -288,8 +406,10 @@ def parse_judge_response(text: str) -> dict:
             data = json.loads(m.group(0))
         except json.JSONDecodeError:
             data = {}
+    if not isinstance(data, dict):
+        data = {}
     verdict = str(data.get("verdict", "")).strip().lower()
-    if verdict not in VERDICT_WEIGHT:
+    if verdict not in VERDICT_WEIGHT and verdict != "not_a_contribution":
         verdict = None
     idx = data.get("evidence_index")
     try:
@@ -319,13 +439,61 @@ def candidate_chunks(p: CandidatePaper, max_tokens: int) -> list[Chunk]:
     return chunks
 
 
-def _fetch_full_text(p: CandidatePaper) -> str:
-    from ..parsers import parse_arxiv_html
+def _evidence_label(p: CandidatePaper, chunk: Chunk) -> str:
+    if "#body" in chunk.chunk_id and p.full_text_version:
+        return f"{p.title} (arXiv {p.full_text_version}, {p.full_text_published or 'date unknown'})"
+    return f"{p.title} ({p.published or p.year or 'n.d.'})"
+
+
+def _fetch_full_text(p: CandidatePaper, before: str | None, http: HttpClient, log=print) -> str:
+    """Fetch a dated arXiv version, using PDF if HTML is unavailable."""
+    from urllib.parse import quote
+    from ..parsers import parse_arxiv_html, _fetch_arxiv_pdf
+
+    aid = p.arxiv_id or arxiv_id_from_doi(p.doi)
     try:
-        _title, text = parse_arxiv_html(f"https://arxiv.org/html/{p.arxiv_id}")
+        if not aid and p.doi:
+            headers = {}
+            key = os.environ.get("S2_API_KEY") or os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+            if key:
+                headers["x-api-key"] = key
+            url = ("https://api.semanticscholar.org/graph/v1/paper/DOI:"
+                   + quote(p.doi, safe="") + "?fields=externalIds")
+            data = json.loads(http.get(url, headers=headers, host_interval=1 if key else 3))
+            aid = extract_arxiv_id((data.get("externalIds") or {}).get("ArXiv") or "")
+        if not aid:
+            return ""
+        version, published = p.arxiv_version, p.published
+        if not version or not published:
+            record = ArxivSource(http).get_paper(aid)
+            if record is None or record.arxiv_id != aid:
+                return ""
+            version, published = record.arxiv_version, record.published
+            if not version or not published or (before and published > before):
+                version, published = aid + "v1", record.first_published
+        if not version:
+            return ""
+        if before:
+            try:
+                if date.fromisoformat(published) > date.fromisoformat(before):
+                    return ""
+            except ValueError:
+                return ""
+        # Version must be pinned, even without a cutoff.
+        if extract_arxiv_id(version) != aid or not re.search(r"v\d+$", version):
+            return ""
+        try:
+            _, text = parse_arxiv_html(f"https://arxiv.org/html/{version}")
+            if not text.strip():
+                raise ValueError("empty HTML")
+        except Exception:
+            _, text = _fetch_arxiv_pdf(f"https://arxiv.org/abs/{version}", ocr="pymupdf")
+        if not text.strip():
+            return ""
+        p.full_text_version, p.full_text_published = version, published
         return text
-    except Exception as e:  # many older papers have no HTML version
-        print(f"  (no full text for {p.arxiv_id}: {e})")
+    except Exception as e:
+        log(f"  Warning: full text unavailable for {p.paper_id}: {e}")
         return ""
 
 
@@ -338,7 +506,7 @@ def _aggregate_papers(claims: list[ClaimAssessment], papers: dict[str, Candidate
         for h in ca.hits:
             pid = h.chunk.doc_id
             score[pid] += h.fused_score
-            best_sim[pid] = max(best_sim[pid], h.dense_score or -1.0)
+            best_sim[pid] = max(best_sim[pid], h.dense_score if h.dense_score is not None else -1.0)
             n_claims[pid].add(ci)
     out = []
     for pid, s in sorted(score.items(), key=lambda kv: -kv[1])[:limit]:
@@ -358,10 +526,21 @@ def run_novelty(title: str, content: str, slug: str, cfg: NoveltyConfig,
     report = NoveltyReport(paper_slug=slug, title=title,
                            config={k: v for k, v in asdict(cfg).items()})
     self_arxiv = cfg.self_arxiv_id or extract_arxiv_id(slug)
+    before = date.fromisoformat(cfg.before).isoformat() if cfg.before else arxiv_id_cutoff(self_arxiv)
 
-    # 1. Claims (queries)
-    claims = extract_claims(content, title=title, max_claims=cfg.max_claims)
-    log(f"  {len(claims)} claims extracted (1 abstract + {len(claims) - 1} contribution sentences)")
+    embedder = get_embedder(cfg.embedder, cache_dir=cfg.cache_dir)
+    log(f"  Embedder: {embedder.name}")
+    corpus = CorpusStore(cfg.corpus_dir, embedder.name) if cfg.corpus_dir else None
+
+    # 1. Extract claims
+    if cfg.judge:
+        claims, usage = llm_extract_claims(title, content, cfg)
+        report.total_prompt_tokens += usage.get("prompt_tokens", 0)
+        report.total_completion_tokens += usage.get("completion_tokens", 0)
+    else:
+        claims = extract_claims(content, title=title, max_claims=cfg.max_claims)
+    report.extracted_claims = len(claims)
+    log(f"  {len(claims)} claims extracted")
     if not claims:
         report.score_basis = "no claims found"
         return report
@@ -369,79 +548,96 @@ def run_novelty(title: str, content: str, slug: str, cfg: NoveltyConfig,
     # 2. Web search
     queries = build_queries(title, claims, cfg.max_queries)
     if cfg.llm_queries:
-        extra, usage = llm_expand_queries(title, claims, cfg)
-        report.total_prompt_tokens += usage["prompt_tokens"]
-        report.total_completion_tokens += usage["completion_tokens"]
-        queries += [q for q in extra if q.lower() not in {x.lower() for x in queries}]
+        try:
+            extra, usage = llm_expand_queries(title, claims, cfg)
+            report.total_prompt_tokens += usage.get("prompt_tokens", 0)
+            report.total_completion_tokens += usage.get("completion_tokens", 0)
+            if not extra:
+                log("  Warning: no LLM search queries returned; using heuristic queries.")
+            for q in extra:
+                if q.casefold() not in {x.casefold() for x in queries}:
+                    queries.append(q)
+            report.config["llm_queries_generated"] = len(extra)
+        except Exception as e:
+            log(f"  Warning: LLM query expansion failed; using heuristic queries ({e}).")
+            report.config["llm_queries_generated"] = 0
     report.queries = queries
-    # Prior work must predate the submission. Use --before if given; otherwise
-    # start from the arXiv id's month and refine with the paper's own record.
-    before = cfg.before or arxiv_id_cutoff(self_arxiv)
     log(f"  Searching {', '.join(cfg.sources)} with {len(queries)} queries...")
     raw = search_all(queries, cfg.sources, per_query=cfg.per_query, before=before,
                      cache_dir=cfg.cache_dir, log=log)
-    candidates = dedupe_candidates(raw)
+    # Infer the cutoff before merging versions.
     if not cfg.before:
-        before = infer_cutoff(candidates, self_title=title, self_arxiv_id=self_arxiv) or before
+        exact = infer_cutoff(raw, self_title=title, self_arxiv_id=self_arxiv,
+                             allow_month_fallback=False)
+        if exact:
+            before = exact
+        elif before:
+            # An arXiv ID gives a month, not an exact day.
+            before = (date.fromisoformat(before).replace(day=1) - timedelta(days=1)).isoformat()
+            log("  Warning: only the submission month is known; excluding that entire month.")
     if before:
         how = "--before" if cfg.before else "the paper's own publication date"
         log(f"  Cutoff: ignoring work published after {before} ({how})")
     else:
-        log("  Warning: no publication date known for this paper, so later work is NOT "
+        log("  Warning: no reliable publication date known for this paper, so later work is NOT "
             "excluded. Pass --before YYYY-MM-DD (e.g. the submission date).")
     report.config["effective_before"] = before
 
-    # 3. Embed + optional persistent corpus
-    embedder = get_embedder(cfg.embedder, cache_dir=cfg.cache_dir)
-    log(f"  Embedder: {embedder.name}")
-    corpus = CorpusStore(cfg.corpus_dir, embedder.name) if cfg.corpus_dir else None
-    if corpus:
-        for p in corpus.papers.values():
-            candidates.append(p)
-        candidates = dedupe_candidates(candidates)
-
-    kept, dropped = filter_candidates(candidates, self_title=title,
-                                      self_arxiv_id=self_arxiv, before=before)
-    log(f"  {len(raw)} hits -> {len(candidates)} unique papers -> {len(kept)} usable "
-        f"({len(dropped)} dropped: self-match, post-dated, or no abstract)")
+    # 3. Filter versions before deduplication.
+    records = corpus.merge_records(raw) if corpus else raw
+    eligible, dropped = filter_candidates(records, self_title=title,
+                                          self_arxiv_id=self_arxiv, before=before)
+    kept = sorted(dedupe_candidates(eligible), key=lambda p: p.paper_id)
+    log(f"  {len(raw)} fresh hits -> {len(kept)} usable unique papers "
+        f"({len(dropped)} source records dropped: self, post-dated/undated, or empty)")
     papers = {p.paper_id: p for p in kept}
     report.candidates = kept
 
     def build_chunks() -> list[Chunk]:
-        out: list[Chunk] = []
-        for p in kept:
-            out.extend(candidate_chunks(p, cfg.chunk_tokens))
-        return out
+        return [c for p in kept for c in candidate_chunks(p, cfg.chunk_tokens)]
 
     chunks = build_chunks()
     if not chunks:
+        report.claims = [ClaimAssessment(claim=c) for c in claims]
         report.score_basis = "no prior work retrieved"
         log("  No prior work retrieved -- check network access and --sources.")
+        if corpus:
+            corpus.add(kept, [], embedder)
+            corpus.save()
         return report
 
     query_vecs = embedder.embed([c.text for c in claims], kind="query")
+    if corpus and corpus.vectors is not None and corpus.vectors.shape[1] != query_vecs.shape[1]:
+        log("  Embedding dimension changed; refreshing stored vectors.")
+        corpus.vectors = None
 
     def make_retriever(chs: list[Chunk]) -> HybridRetriever:
         if corpus:
             corpus.add(kept, chs, embedder)
-            allowed = set(papers)
-            mask = [i for i, c in enumerate(corpus.chunks) if c.doc_id in allowed]
-            return HybridRetriever([corpus.chunks[i] for i in mask], corpus.vectors[mask], cfg)
+            return HybridRetriever(corpus.chunks, corpus.vectors, cfg, cache_path=corpus.path)
         return HybridRetriever(chs, embedder.embed([c.text for c in chs], kind="passage"), cfg)
 
     retriever = make_retriever(chunks)
 
-    # 4. Optional full text for the most relevant arXiv papers, then re-index
+    # 4. Fetch full text for ranked papers
     if cfg.full_text > 0:
-        prelim = [ClaimAssessment(claim=c, hits=retriever.search(c.text, v)[0])
+        prelim = [ClaimAssessment(claim=c, hits=retriever.search(c.text, v, top_k=2 * cfg.pool)[0])
                   for c, v in zip(claims, query_vecs)]
-        top = [r["paper_id"] for r in _aggregate_papers(prelim, papers, limit=cfg.full_text * 2)]
-        fetched = 0
+        top = [r["paper_id"] for r in _aggregate_papers(prelim, papers, limit=len(papers))]
+        fetched_versions: set[str] = set()
+        http = HttpClient(cache_dir=cfg.cache_dir)
         for pid in top:
+            if len(fetched_versions) >= cfg.full_text:
+                break
             p = papers[pid]
-            if p.arxiv_id and not p.full_text and fetched < cfg.full_text:
-                p.full_text = _fetch_full_text(p)
-                fetched += bool(p.full_text)
+            p.full_text = _fetch_full_text(p, before, http, log)
+            if p.full_text and p.full_text_version in fetched_versions:
+                p.full_text = p.full_text_version = p.full_text_published = ""
+            if p.full_text:
+                fetched_versions.add(p.full_text_version)
+        fetched = len(fetched_versions)
+        report.config["full_text_fetched"] = fetched
+        log(f"  Full text: fetched {fetched} of {cfg.full_text} requested papers")
         if fetched:
             chunks = build_chunks()
             retriever = make_retriever(chunks)
@@ -462,16 +658,33 @@ def run_novelty(title: str, content: str, slug: str, cfg: NoveltyConfig,
     if cfg.judge:
         log(f"  Judging {len(report.claims)} claims with {cfg.model}...")
         for ca in report.claims:
-            usage = judge_claim(ca, papers, cfg)
-            report.total_prompt_tokens += usage["prompt_tokens"]
-            report.total_completion_tokens += usage["completion_tokens"]
+            for _ in range(cfg.judge_retries + 1):
+                try:
+                    usage = judge_claim(ca, papers, cfg)
+                    report.total_prompt_tokens += usage.get("prompt_tokens", 0)
+                    report.total_completion_tokens += usage.get("completion_tokens", 0)
+                    if ca.verdict is not None:
+                        ca.judge_error = ""
+                        break
+                    ca.judge_error = "unparsed judge verdict"
+                except Exception as e:
+                    ca.judge_error = f"{type(e).__name__}: judge call failed"
+            else:
+                ca.verdict = ca.evidence_chunk_id = None
+                ca.explanation = ca.key_difference = ""
+                log(f"  Warning: skipping {ca.claim.chunk_id} after {cfg.judge_retries + 1} attempts: {ca.judge_error}")
 
-    # 7. Score
+    # 7. Score valid contribution verdicts
     judged = [ca for ca in report.claims if ca.verdict in VERDICT_WEIGHT]
-    if judged:
-        report.novelty_score = sum(VERDICT_WEIGHT[c.verdict] for c in judged) / len(judged)
-        report.score_basis = (f"llm_judge: mean over {len(judged)} claims of "
+    report.judged_claims = len(judged)
+    if cfg.judge:
+        report.score_basis = (f"llm_judge: judged {len(judged)} of {report.extracted_claims} claims; "
                               "novel=1, partial=0.5, anticipated=0")
+        if judged:
+            report.novelty_score = sum(VERDICT_WEIGHT[c.verdict] for c in judged) / len(judged)
+        else:
+            report.score_basis += "; no valid contribution verdicts"
+        log(f"  Judged {len(judged)} of {report.extracted_claims} claims")
     else:
         sims = [c.max_similarity for c in report.claims if c.max_similarity is not None]
         if sims:
@@ -490,6 +703,10 @@ def render_markdown(report: NoveltyReport) -> str:
     lines = [f"# Novelty report: {report.title}", ""]
     if report.novelty_score is not None:
         lines += [f"**Novelty score:** {report.novelty_score:.2f}  ", f"_{report.score_basis}_", ""]
+    if report.config.get("judge"):
+        lines += [f"**Judged {report.judged_claims} of {report.extracted_claims} extracted claims.**", ""]
+        if report.novelty_score is None:
+            lines += [f"No novelty score available: {report.score_basis}.", ""]
     cutoff = report.config.get("effective_before")
     lines += [f"Prior work considered: published on or before **{cutoff}**." if cutoff else
               "⚠️ No cutoff date: work published *after* this paper may appear below "
@@ -511,13 +728,15 @@ def render_markdown(report: NoveltyReport) -> str:
         sim = f"max cos {c.max_similarity:.3f}" if c.max_similarity is not None else ""
         lines += [f"### [{tag}] {c.claim.section or 'Claim'} ({sim})", "",
                   "> " + c.claim.text.split("\n", 1)[-1], ""]
+        if c.judge_error:
+            lines += [f"Judge skipped: {c.judge_error}.", ""]
         if c.explanation:
             lines += [c.explanation, ""]
         if c.key_difference:
             lines += [f"**What is new:** {c.key_difference}", ""]
         for h in c.hits[:3]:
             p = papers.get(h.chunk.doc_id)
-            name = f"{p.title} ({p.year})" if p else h.chunk.doc_id
+            name = _evidence_label(p, h.chunk) if p else h.chunk.doc_id
             star = " ⟵ cited by judge" if h.chunk.chunk_id == c.evidence_chunk_id else ""
             snippet = h.chunk.text.split("\n", 1)[-1][:280]
             lines.append(f"- **{name}**{star} — cos {h.dense_score:.3f}, "

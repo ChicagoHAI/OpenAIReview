@@ -12,8 +12,7 @@ Sources
                        you in the polite pool). Abstracts arrive as an
                        inverted index and are reconstructed here.
 
-Every response is cached on disk (JSON, keyed by URL hash) so iterating on
-the ranking/judging stages never re-hits the APIs.
+Responses are cached on disk (keyed by URL hash) for seven days.
 """
 
 from __future__ import annotations
@@ -26,6 +25,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from datetime import date, timedelta
+from dataclasses import replace
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -46,20 +46,21 @@ _ARXIV_ID = re.compile(r"(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(v\d+)?",
 
 class HttpClient:
     def __init__(self, cache_dir: str | Path | None = None, min_interval: float = 1.0,
-                 timeout: float = 30.0, retries: int = 3):
+                 timeout: float = 30.0, retries: int = 3, cache_ttl: float = 7 * 86400):
         self.cache_dir = Path(cache_dir).expanduser() / "http" if cache_dir else None
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.min_interval = min_interval
         self.timeout = timeout
         self.retries = retries
+        self.cache_ttl = cache_ttl
         self._last: dict[str, float] = {}
 
     def get(self, url: str, headers: dict | None = None, host_interval: float | None = None) -> str:
         cache_file = None
         if self.cache_dir:
             cache_file = self.cache_dir / (hashlib.sha256(url.encode()).hexdigest() + ".txt")
-            if cache_file.exists():
+            if cache_file.exists() and time.time() - cache_file.stat().st_mtime < self.cache_ttl:
                 return cache_file.read_text()
         host = url.split("/")[2]
         interval = self.min_interval if host_interval is None else host_interval
@@ -112,6 +113,13 @@ def extract_arxiv_id(text: str) -> str:
     return m.group(1) if m else ""
 
 
+def arxiv_id_from_doi(doi: str) -> str:
+    """DataCite DOIs for arXiv preprints encode the arXiv identifier."""
+    doi = (doi or "").lower().removeprefix("https://doi.org/")
+    prefix = "10.48550/arxiv."
+    return extract_arxiv_id(doi[len(prefix):]) if doi.startswith(prefix) else ""
+
+
 def reconstruct_inverted_abstract(inv: dict | None) -> str:
     """OpenAlex ships abstracts as ``{word: [positions]}``."""
     if not inv:
@@ -144,7 +152,7 @@ class Source:
 
 class ArxivSource(Source):
     name = "arxiv"
-    BASE = "http://export.arxiv.org/api/query"
+    BASE = "https://export.arxiv.org/api/query"
 
     def search(self, query, limit=25, before=None):
         terms = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]+", query)
@@ -163,17 +171,27 @@ class ArxivSource(Source):
         })
         return self.parse(self.http.get(url, host_interval=3.0))
 
+    def get_paper(self, arxiv_id: str) -> CandidatePaper | None:
+        url = f"{self.BASE}?" + urlencode({"id_list": arxiv_id, "max_results": 1})
+        return next(iter(self.parse(self.http.get(url, host_interval=3.0))), None)
+
     @staticmethod
     def parse(xml_text: str) -> list[CandidatePaper]:
         root = ET.fromstring(xml_text)
         out = []
         for e in root.findall(f"{_ATOM}entry"):
             raw_id = (e.findtext(f"{_ATOM}id") or "").strip()
-            aid = extract_arxiv_id(raw_id.split("/abs/")[-1])
+            version = raw_id.split("/abs/")[-1]
+            aid = extract_arxiv_id(version)
+            exact_version = version if re.fullmatch(_ARXIV_ID, version) and re.search(r"v\d+$", version) else ""
             title = re.sub(r"\s+", " ", e.findtext(f"{_ATOM}title") or "").strip()
             if not title or not aid:
                 continue
-            published = (e.findtext(f"{_ATOM}published") or "")[:10]
+            first_published = (e.findtext(f"{_ATOM}published") or "")[:10]
+            # Atom returns the latest version's summary, but published is the
+            # first submission. Only a v1 summary can inherit that date.
+            updated = (e.findtext(f"{_ATOM}updated") or "")[:10]
+            published = first_published if exact_version.endswith("v1") else updated
             doi = ""
             for child in e:
                 if child.tag.endswith("doi"):
@@ -182,10 +200,11 @@ class ArxivSource(Source):
                 paper_id=f"arxiv:{aid}", title=title,
                 abstract=re.sub(r"\s+", " ", e.findtext(f"{_ATOM}summary") or "").strip(),
                 year=_year(published), published=published,
-                url=f"https://arxiv.org/abs/{aid}",
+                url=f"https://arxiv.org/abs/{exact_version or aid}",
                 authors=[(a.findtext(f"{_ATOM}name") or "").strip()
                          for a in e.findall(f"{_ATOM}author")][:20],
                 sources=["arxiv"], arxiv_id=aid, doi=doi,
+                first_published=first_published, arxiv_version=exact_version,
             ))
         return out
 
@@ -212,8 +231,8 @@ class SemanticScholarSource(Source):
         out = []
         for p in json.loads(body).get("data") or []:
             ext = p.get("externalIds") or {}
-            aid = ext.get("ArXiv") or ""
             doi = (ext.get("DOI") or "").lower()
+            aid = extract_arxiv_id(ext.get("ArXiv") or "") or arxiv_id_from_doi(doi)
             pid = (f"arxiv:{aid}" if aid else f"doi:{doi}" if doi else f"s2:{p.get('paperId')}")
             if not p.get("title"):
                 continue
@@ -233,7 +252,7 @@ class OpenAlexSource(Source):
     def search(self, query, limit=25, before=None):
         params = {"search": query[:300], "per-page": min(limit, 200),
                   "select": "id,doi,title,publication_date,publication_year,"
-                            "abstract_inverted_index,authorships,ids,primary_location"}
+                            "abstract_inverted_index,authorships,ids,primary_location,locations"}
         if before:
             params["filter"] = f"to_publication_date:{before}"
         mailto = os.environ.get("OPENALEX_MAILTO")
@@ -251,7 +270,10 @@ class OpenAlexSource(Source):
                 continue
             doi = (w.get("doi") or "").lower().replace("https://doi.org/", "")
             loc = (w.get("primary_location") or {}).get("landing_page_url") or ""
-            aid = extract_arxiv_id(loc) if "arxiv.org" in loc else ""
+            locations = [loc] + [x.get("landing_page_url") or "" for x in w.get("locations") or []]
+            aid = arxiv_id_from_doi(doi) or next(
+                (aid for url in locations if "arxiv.org/" in url
+                 and (aid := extract_arxiv_id(url))), "")
             pid = f"arxiv:{aid}" if aid else f"doi:{doi}" if doi else f"openalex:{w.get('id', '').rsplit('/', 1)[-1]}"
             out.append(CandidatePaper(
                 paper_id=pid, title=title,
@@ -285,72 +307,83 @@ def arxiv_id_cutoff(arxiv_id: str) -> str | None:
 
 
 def infer_cutoff(papers: list[CandidatePaper], self_title: str = "",
-                 self_arxiv_id: str = "", self_title_threshold: float = 0.9) -> str | None:
-    """The submission's own first publication date, so later work is excluded.
-
-    Prefers the earliest date of any search result that *is* the submission
-    (same arXiv id, or near-identical title); falls back to the month in its
-    arXiv id. Returns None when the paper is not online (e.g. a private PDF).
-    """
-    dates = [p.published[:10] for p in papers if p.published and (
-        (self_arxiv_id and p.arxiv_id == self_arxiv_id)
-        or (self_title and title_similarity(self_title, p.title) >= self_title_threshold))]
-    dates = [d for d in dates if re.match(r"\d{4}-\d{2}-\d{2}$", d)]
-    if dates:
-        return min(dates)
-    return arxiv_id_cutoff(self_arxiv_id)
+                 self_arxiv_id: str = "", self_title_threshold: float = 0.9,
+                 allow_month_fallback: bool = True) -> str | None:
+    """Infer from an arXiv ID or an unambiguous exact title."""
+    if self_arxiv_id:
+        candidates = [p for p in papers if (extract_arxiv_id(p.arxiv_id) or
+                                             arxiv_id_from_doi(p.doi)) == self_arxiv_id]
+    else:
+        title = normalize_title(self_title)
+        candidates = [p for p in papers if title and normalize_title(p.title) == title]
+        if len({p.arxiv_id for p in candidates if p.arxiv_id}) > 1:
+            return None
+        # An exact title may still be ambiguous when author sets disagree.
+        author_sets = [{a.casefold() for a in p.authors if a} for p in candidates if p.authors]
+        if any(not a.intersection(b) for i, a in enumerate(author_sets) for b in author_sets[i+1:]):
+            return None
+    dates = []
+    for p in candidates:
+        val = p.first_published or p.published
+        try:
+            dates.append(date.fromisoformat(val[:10]).isoformat())
+        except ValueError:
+            continue
+    return min(dates) if dates else (arxiv_id_cutoff(self_arxiv_id) if allow_month_fallback else None)
 
 
 def dedupe_candidates(papers: list[CandidatePaper], title_threshold: float = 0.93) -> list[CandidatePaper]:
-    """Merge the same paper returned by several sources.
+    """Merge eligible versions without separating an abstract from its date."""
+    def keys(p):
+        return [(kind, val) for kind, val in (
+            ("id", p.paper_id), ("arxiv", p.arxiv_id), ("doi", p.doi),
+            ("title", normalize_title(p.title))) if val]
 
-    Identity: arXiv id, then DOI, then near-identical normalised title
-    (preprint vs. published version usually differ only in punctuation).
-    Merged records keep the longest abstract and union of sources.
-    """
-    merged: list[CandidatePaper] = []
-    by_key: dict[str, CandidatePaper] = {}
-    by_title: dict[str, CandidatePaper] = {}
-    for p in papers:
-        keys = [k for k in (f"arxiv:{p.arxiv_id}" if p.arxiv_id else "",
-                            f"doi:{p.doi}" if p.doi else "") if k]
-        hit = next((by_key[k] for k in keys if k in by_key), None)
-        nt = normalize_title(p.title)
-        if hit is None and nt:
-            hit = by_title.get(nt)
-            if hit is None and len(nt) > 20:
-                # Fuzzy fallback only against same-prefix titles to stay O(n) in practice.
-                for t, cand in by_title.items():
-                    if t[:12] == nt[:12] and title_similarity(t, nt) >= title_threshold:
-                        hit = cand
-                        break
-        if hit is None:
-            hit = CandidatePaper(**{**p.__dict__, "sources": list(p.sources),
-                                    "authors": list(p.authors)})
-            merged.append(hit)
-        else:
-            if len(p.abstract) > len(hit.abstract):
-                hit.abstract = p.abstract
-            hit.arxiv_id = hit.arxiv_id or p.arxiv_id
-            hit.doi = hit.doi or p.doi
-            # Keep the EARLIEST date: a 2024 journal version of a 2021 preprint
-            # is still 2021 prior work and must not be dropped as "post-dated".
-            if p.published and (not hit.published or p.published < hit.published):
-                hit.published = p.published
-            if p.year and (not hit.year or p.year < hit.year):
-                hit.year = p.year
-            hit.url = hit.url or p.url
-            hit.authors = hit.authors or p.authors
-            for s in p.sources:
-                if s not in hit.sources:
-                    hit.sources.append(s)
-            if hit.arxiv_id and not hit.paper_id.startswith("arxiv:"):
-                hit.paper_id = f"arxiv:{hit.arxiv_id}"
-        for k in (f"arxiv:{hit.arxiv_id}" if hit.arxiv_id else "", f"doi:{hit.doi}" if hit.doi else ""):
-            if k:
-                by_key[k] = hit
-        if nt:
-            by_title.setdefault(nt, hit)
+    def same_paper(p, q):
+        return (p.paper_id == q.paper_id
+                or bool(p.arxiv_id and p.arxiv_id == q.arxiv_id)
+                or bool(p.doi and p.doi == q.doi)
+                or (normalize_title(p.title) == normalize_title(q.title) != ""
+                    and (not p.authors or not q.authors
+                         or set(map(str.casefold, p.authors)) & set(map(str.casefold, q.authors)))))
+
+    groups: dict[int, list[CandidatePaper]] = {}
+    aliases: dict[tuple[str, str], set[int]] = {}
+    for idx, original in enumerate(papers):
+        p = replace(original, arxiv_id=extract_arxiv_id(original.arxiv_id)
+                    or arxiv_id_from_doi(original.doi))
+        matches = []
+        ids = {p.arxiv_id} if p.arxiv_id else set()
+        for i in sorted({i for key in keys(p) for i in aliases.get(key, ())}):
+            group = groups[i]
+            group_ids = {q.arxiv_id for q in group if q.arxiv_id}
+            if ids and group_ids and ids != group_ids:
+                continue
+            if any(same_paper(p, q) for q in group):
+                matches.append(i)
+                ids.update(group_ids)
+        target = matches[0] if matches else idx
+        groups.setdefault(target, []).append(p)
+        for key in keys(p):
+            aliases.setdefault(key, set()).add(target)
+        for i in matches[1:]:
+            for q in groups.pop(i):
+                groups[target].append(q)
+                for key in keys(q):
+                    aliases[key].discard(i)
+                    aliases[key].add(target)
+
+    merged = []
+    for group in groups.values():
+        selected = max(group, key=lambda p: (len(p.abstract), p.published, p.year or 0,
+                                              p.abstract, p.paper_id, p.arxiv_version))
+        aid = selected.arxiv_id or next((q.arxiv_id for q in group if q.arxiv_id), "")
+        doi = selected.doi or next((q.doi for q in group if q.doi), "")
+        dates = [q.first_published or q.published for q in group if q.first_published or q.published]
+        merged.append(replace(
+            selected, arxiv_id=aid, doi=doi, paper_id=f"arxiv:{aid}" if aid else selected.paper_id,
+            authors=list(selected.authors), sources=sorted({s for q in group for s in q.sources}),
+            first_published=min(dates) if dates else ""))
     return merged
 
 
@@ -361,22 +394,22 @@ def filter_candidates(
     before: str | None = None,
     self_title_threshold: float = 0.9,
 ) -> tuple[list[CandidatePaper], list[CandidatePaper]]:
-    """Drop the submission itself (and its other versions) and post-dated work.
-
-    Without this the top hit is almost always the paper under review, which
-    is already on arXiv, and every claim looks "anticipated".
-    Returns ``(kept, dropped)``.
-    """
+    """Drop individual source versions that are self, undated, late or empty."""
     kept, dropped = [], []
+    cutoff = date.fromisoformat(before) if before else None
+    normalized = normalize_title(self_title)
     for p in papers:
-        is_self = (
-            (self_arxiv_id and p.arxiv_id == self_arxiv_id)
-            or (self_title and title_similarity(self_title, p.title) >= self_title_threshold)
-        )
-        too_new = bool(before and p.published and p.published[:10] > before)
-        if before and not p.published and p.year and p.year > int(before[:4]):
-            too_new = True
-        (dropped if (is_self or too_new or not p.abstract) else kept).append(p)
+        aid = extract_arxiv_id(p.arxiv_id) or arxiv_id_from_doi(p.doi)
+        is_self = ((self_arxiv_id and aid == self_arxiv_id)
+                   or (normalized and normalized == normalize_title(p.title)))
+        too_new = False
+        if cutoff:
+            try:
+                evidence_date = date.fromisoformat(p.published[:10])
+                too_new = evidence_date > cutoff
+            except ValueError:
+                too_new = not p.year or p.year >= cutoff.year
+        (dropped if is_self or too_new or not p.abstract.strip() else kept).append(p)
     return kept, dropped
 
 

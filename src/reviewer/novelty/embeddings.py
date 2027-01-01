@@ -15,9 +15,9 @@ Backends (selected with ``--embedder``):
   existing ``OPENAI_API_KEY`` / ``OPENAI_BASE_URL``. Default
   ``text-embedding-3-small``.
 * ``hashing`` -- dependency-free signed feature hashing of uni/bigrams.
-  Not semantic; used for tests/offline runs and as a last-resort fallback.
+  Not semantic; explicitly selected for tests/offline runs.
 * ``auto`` -- sentence-transformers if installed, else OpenAI if a key is set,
-  else hashing (with a warning).
+  otherwise fail with an actionable error.
 
 ``CachedEmbedder`` wraps any backend with a SQLite cache keyed on
 (model, kind, sha256(text)), so re-running on the same paper -- or on a
@@ -31,7 +31,6 @@ import math
 import os
 import re
 import sqlite3
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -201,10 +200,11 @@ def get_embedder(spec: str = "auto", cache_dir: str | Path | None = None) -> Emb
             if os.environ.get("OPENAI_API_KEY"):
                 emb = OpenAIEmbedder()
             else:
-                print("  Warning: no semantic embedder available (install "
-                      "'openaireview[novelty-local]' or set OPENAI_API_KEY); "
-                      "falling back to lexical hashing embeddings.", file=sys.stderr)
-                emb = HashingEmbedder()
+                raise RuntimeError(
+                    "No semantic embedder available. Install 'openaireview[novelty-local]' "
+                    "or set OPENAI_API_KEY; for non-semantic offline retrieval, "
+                    "explicitly pass --embedder hashing."
+                )
     else:
         raise ValueError(f"Unknown embedder spec: {spec!r} "
                          "(use auto, hashing, st:<model>, openai:<model>)")

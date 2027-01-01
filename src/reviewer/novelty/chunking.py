@@ -92,6 +92,13 @@ _ROADMAP = re.compile(
     re.IGNORECASE,
 )
 
+_PRESENTATIONAL = re.compile(
+    r"\b(?:we (?:describe|discuss|review|summari[sz]e) (?:the|our) (?:paper|article|structure|"
+    r"results|related work)|(?:section|figure|table)\s+\d+\s+(?:shows|lists|presents|describes)|"
+    r"we (?:leave|defer) .{0,100} future work|(?:we|this paper) (?:aim|aims) to)\b",
+    re.I,
+)
+
 
 def split_sections(text: str) -> list[tuple[str, str]]:
     """Split a document into ``(heading, body)`` pairs.
@@ -213,19 +220,22 @@ def extract_claims(
     max_claims: int = 12,
     min_chars: int = 50,
     max_chars: int = 600,
+    *,
+    contribution_pool: bool = False,
 ) -> list[Chunk]:
     """Extract the submission's contribution claims to use as queries.
 
-    Always returns the abstract first (a document-level query), followed by
+    Normally returns the abstract first (a document-level query), followed by
     cue-matched contribution sentences from the abstract, introduction and
     conclusion (where authors state what is new), then other sections.
     Each claim gets its preceding sentence as context when it starts with a
     pronoun-like reference ("This", "It", "These") that would otherwise be
-    unresolvable.
+    unresolvable. For LLM selection, contribution_pool omits the whole abstract
+    and ranks all eligible sentences, including those without explicit cues.
     """
     doc_id = "submission"
     claims: list[Chunk] = []
-    abstract = find_abstract(text)
+    abstract = "" if contribution_pool else find_abstract(text)
     if abstract:
         claims.append(Chunk(
             chunk_id=f"{doc_id}#claim0", doc_id=doc_id,
@@ -243,18 +253,19 @@ def extract_claims(
         sents = split_sentences(body)
         for i, s in enumerate(sents):
             order += 1
-            if not (min_chars <= len(s) <= max_chars) or not _CLAIM_CUES.search(s):
+            cue = bool(_CLAIM_CUES.search(s))
+            if not min_chars <= len(s) <= max_chars or (not contribution_pool and not cue):
                 continue
-            if _ROADMAP.search(s):
+            if _ROADMAP.search(s) or (contribution_pool and _PRESENTATIONAL.search(s)):
                 continue
-            if i > 0 and re.match(
+            if not contribution_pool and i > 0 and re.match(
                     r"(?i)(this|these|it|they|such)\b(?!\s+(?:paper|work|study|article|thesis|chapter)\b)", s):
                 s = f"{sents[i - 1]} {s}"
             key = re.sub(r"\W+", " ", s.lower()).strip()
             if key in seen:
                 continue
             seen.add(key)
-            tier = 0 if priority.search(heading or "") else 1
+            tier = (0 if priority.search(heading or "") else 1) + (2 if not cue else 0)
             ranked.append((tier, order, heading, s))
 
     ranked.sort(key=lambda r: (r[0], r[1]))
@@ -265,3 +276,14 @@ def extract_claims(
             kind="claim", position=len(claims),
         ))
     return claims
+
+
+def contribution_candidates(text: str, title: str, max_chars: int = 30000) -> list[Chunk]:
+    candidates = extract_claims(text, title, max_claims=150, min_chars=35, max_chars=1200,
+                                contribution_pool=True)
+    used = 0
+    for i, candidate in enumerate(candidates):
+        used += len(candidate.text)
+        if used > max_chars:
+            return candidates[:i]
+    return candidates

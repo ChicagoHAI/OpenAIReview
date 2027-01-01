@@ -81,6 +81,26 @@ class BM25:
     def from_texts(cls, texts: list[str], **kw) -> "BM25":
         return cls([tokenize(t) for t in texts], **kw)
 
+    def to_dict(self) -> dict:
+        return {"k1": self.k1, "b": self.b, "doc_len": self.doc_len,
+                "postings": dict(self.postings)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "BM25":
+        """Restore a JSON index without executing serialized Python objects."""
+        obj = cls.__new__(cls)
+        obj.k1, obj.b = data["k1"], data["b"]
+        obj.doc_len = data["doc_len"]
+        obj.n_docs = len(obj.doc_len)
+        obj.avgdl = sum(obj.doc_len) / obj.n_docs if obj.n_docs else 0.0
+        obj.postings = {term: [tuple(pair) for pair in rows] for term, rows in data["postings"].items()}
+        if any(not 0 <= i < obj.n_docs or tf < 1
+               for rows in obj.postings.values() for i, tf in rows):
+            raise ValueError("invalid cached BM25 postings")
+        obj.idf = {t: math.log(1.0 + (obj.n_docs - len(rows) + 0.5) / (len(rows) + 0.5))
+                   for t, rows in obj.postings.items()}
+        return obj
+
     def scores(self, query_tokens: list[str]) -> dict[int, float]:
         """Sparse scores: only documents sharing at least one query term."""
         acc: dict[int, float] = defaultdict(float)

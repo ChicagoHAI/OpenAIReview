@@ -304,20 +304,27 @@ def test_pipeline_with_judge(fake_web, monkeypatch):
     calls = []
 
     def fake_chat(messages, model=None, max_tokens=0, reasoning_effort=None, **kw):
-        calls.append(messages[0]["content"])
-        verdict = "anticipated" if "RouteFormer" in messages[0]["content"].split("PRIOR WORK")[0] else "novel"
-        return json.dumps({"verdict": verdict, "evidence_index": 1,
-                           "explanation": "e", "key_difference": "d"}), \
-            {"prompt_tokens": 10, "completion_tokens": 5}
+        prompt = messages[0]["content"]
+        calls.append(prompt)
+        usage = {"prompt_tokens": 10, "completion_tokens": 5}
+        if "CANDIDATE SENTENCES" in prompt:
+            return "[1, 2]", usage
+        if "literature-search" in prompt:
+            return '["sparse conditional computation"]', usage
+        return json.dumps({"verdict": "anticipated", "evidence_index": 1,
+                           "explanation": "e", "key_difference": "d"}), usage
 
     import reviewer.client
     monkeypatch.setattr(reviewer.client, "chat", fake_chat)
     rep = pl.run_novelty("Sparse Routing for Efficient Transformers", PAPER, "sr", _cfg(judge=True))
-    assert len(calls) == len(rep.claims)
+    assert len(calls) == len(rep.claims) + 2
+    assert rep.claims[0].claim.kind == "claim"
+    assert "sparse conditional computation" in fake_web["queries"]
     assert rep.claims[0].verdict == "anticipated"
     assert rep.claims[0].evidence_chunk_id == rep.claims[0].hits[0].chunk.chunk_id
     assert rep.score_basis.startswith("llm_judge")
     assert rep.total_prompt_tokens == 10 * len(calls)
+    assert rep.extracted_claims == rep.judged_claims == 2
 
 
 def test_parse_judge_response_robust():
@@ -373,7 +380,9 @@ def test_dedupe_keeps_earliest_date():
     journal = CandidatePaper("doi:10.1/j", "A great method for things", abstract="a longer abstract",
                              doi="10.1/j", published="2024-03-01", year=2024)
     [m] = dedupe_candidates([journal, pre])
-    assert m.published == "2021-01-05" and m.year == 2021
+    assert m.first_published == "2021-01-05"
+    assert m.published == "2024-03-01" and m.year == 2024
+    assert m.abstract == journal.abstract
 
 
 def test_pipeline_excludes_later_work_by_default(monkeypatch):

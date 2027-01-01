@@ -561,7 +561,11 @@ def cmd_novelty(args: argparse.Namespace) -> None:
         corpus_dir=args.corpus_dir,
     )
     print("Assessing novelty...")
-    report = run_novelty(title, content, slug, cfg)
+    try:
+        report = run_novelty(title, content, slug, cfg)
+    except (RuntimeError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -572,6 +576,8 @@ def cmd_novelty(args: argparse.Namespace) -> None:
 
     if report.novelty_score is not None:
         print(f"  Novelty score: {report.novelty_score:.2f} ({report.score_basis.split(':')[0]})")
+    if cfg.judge:
+        print(f"  Judged {report.judged_claims} of {report.extracted_claims} extracted claims")
     for r in report.related_papers[:5]:
         print(f"    - {r['title'][:80]} ({r['year']})  max cos {r['max_similarity']:.3f}")
     print(f"Results saved to: {json_path}\n                  {md_path}")
@@ -658,10 +664,10 @@ def main() -> None:
                                 help="Results per query per source (default: 25)")
     novelty_parser.add_argument("--max-queries", type=int, default=8,
                                 help="Max heuristic search queries (default: 8)")
-    novelty_parser.add_argument("--llm-queries", action="store_true",
-                                help="Also ask the LLM for queries using alternative terminology")
+    novelty_parser.add_argument("--llm-queries", action=argparse.BooleanOptionalAction, default=None,
+                                help="LLM query expansion (default: on with judge, off with --no-judge)")
     novelty_parser.add_argument("--max-claims", type=int, default=12,
-                                help="Max claims to assess, including the abstract (default: 12)")
+                                help="Max claims to assess (default: 12)")
     novelty_parser.add_argument("--before", default=None, metavar="YYYY-MM-DD",
                                 help="Ignore work published after this date (e.g. submission date)")
     novelty_parser.add_argument("--arxiv-id", default=None,
@@ -681,11 +687,11 @@ def main() -> None:
     novelty_parser.add_argument("--rrf-k", type=int, default=60,
                                 help="Reciprocal Rank Fusion constant (default: 60)")
     novelty_parser.add_argument("--full-text", type=int, default=0, metavar="N",
-                                help="Fetch arXiv full text for the N most related papers (default: 0)")
+                                help="Fetch up to N related arXiv papers, HTML or PDF (default: 0)")
     novelty_parser.add_argument("--no-judge", action="store_true",
-                                help="Retrieval only; skip the LLM novelty verdicts (no API key needed)")
+                                help="Retrieval only; skip contribution extraction and judge LLM calls")
     novelty_parser.add_argument("--model", default=DEFAULT_MODEL,
-                                help="Model for the judge (default: anthropic/claude-opus-4-6)")
+                                help="Model for extraction, queries and judge (default: MODEL or review default)")
     novelty_parser.add_argument(
         "--provider", choices=["openrouter", "openai", "anthropic", "gemini", "mistral"],
         default=None, help="LLM provider (default: auto-detect)",

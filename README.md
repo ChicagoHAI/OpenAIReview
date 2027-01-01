@@ -110,10 +110,11 @@ Review an academic paper for technical and logical issues. Accepts a local file 
 
 ### `openaireview novelty <file_or_url>`
 
-Check how novel a paper's contributions are. Extracts the abstract and contribution claims, searches arXiv / Semantic Scholar / OpenAlex for prior work, chunks and indexes the results with **BM25** and **dense embeddings** (exact or **HNSW ANN** index), fuses the two rankings with Reciprocal Rank Fusion, and (unless `--no-judge`) asks the LLM whether each claim is `anticipated`, `partial` or `novel` given the retrieved evidence. Writes `<slug>.novelty.json` and a readable `<slug>.novelty.md`.
+Check how novel a paper's contributions are. With the judge enabled, selects distinct contribution claims using the configured LLM and expands search queries using alternative terminology; retrieval-only mode uses the abstract and heuristic claims. It searches arXiv / Semantic Scholar / OpenAlex for prior work, chunks and indexes the results with **BM25** and **dense embeddings** (exact or **HNSW ANN** index), fuses the two rankings with Reciprocal Rank Fusion, and (unless `--no-judge`) asks the LLM whether each claim is `anticipated`, `partial` or `novel` given the retrieved evidence. Writes `<slug>.novelty.json` and a readable `<slug>.novelty.md`.
 
 ```bash
-pip install "openaireview[novelty]"          # numpy + hnswlib; embeddings via OPENAI_API_KEY
+pip install "openaireview[novelty]"          # NumPy; embeddings via OPENAI_API_KEY
+pip install "openaireview[novelty-ann]"      # optional HNSW, may need a C++ compiler
 pip install "openaireview[novelty-local]"    # + sentence-transformers (local BGE embeddings)
 
 openaireview novelty paper.pdf --before 2026-01-15
@@ -130,14 +131,26 @@ openaireview novelty paper.pdf --llm-queries --full-text 5 --corpus-dir ~/papers
 | `--ann` | `auto` | `auto` (exact < 5k chunks, else HNSW), `exact`, `hnsw`, `faiss`, `hnswlib` |
 | `--top-k` | `5` | Evidence chunks per claim |
 | `--chunk-tokens` | `200` | Max tokens per chunk |
-| `--llm-queries` | off | Ask the LLM for extra queries using alternative terminology |
-| `--full-text` | `0` | Fetch arXiv full text for the N most related papers |
-| `--corpus-dir` | (none) | Persistent local corpus that grows across runs |
-| `--no-judge` | off | Retrieval only (no LLM calls) |
+| `--llm-queries` / `--no-llm-queries` | on with judge | Ask the LLM for extra queries using alternative terminology; off by default with `--no-judge` |
+| `--full-text` | `0` | Fetch up to N successfully retrieved arXiv full texts (HTML, then PDF); resolve DOI-only hits when possible and use a dated version |
+| `--corpus-dir` | (none) | Persistent source-version library; embeddings and indexes are reused for unchanged, cutoff-eligible evidence |
+| `--no-judge` | off | Retrieval only (no LLM calls by default; explicit `--llm-queries` enables query expansion) |
 | `--model`, `--provider`, `--reasoning-effort` | as `review` | Judge model settings |
-| `--cache-dir` / `--no-cache` | `~/.cache/openaireview/novelty` | HTTP + embedding cache |
+| `--cache-dir` / `--no-cache` | `~/.cache/openaireview/novelty` | HTTP (7-day expiry) + content-addressed embedding cache |
 
 Optional env vars: `S2_API_KEY` (higher Semantic Scholar rate limit), `OPENALEX_MAILTO` (OpenAlex polite pool).
+
+Auto embeddings require a local semantic model or `OPENAI_API_KEY`; use
+`--embedder hashing` explicitly for offline tests. ANN is optional (exact search
+works without it); install `novelty-ann` or `faiss-cpu` for HNSW.
+
+With a cutoff, source versions are filtered before deduplication. Unknown dates
+and ambiguous same-year/month dates are excluded conservatively. Full text is
+pinned to an eligible arXiv version. Legacy corpora are rebuilt because merged
+records may lack version provenance. Check source dates for rigorous evaluation.
+
+Reports show judged k of n claims. Failed calls and non-contributions do not
+count towards the novelty score; no valid verdicts means no judged score.
 
 > The retrieval-only score (`--no-judge`) is an uncalibrated similarity signal; use it to rank and compare runs with the same embedder, not as an absolute verdict. Novelty verdicts are only as good as the retrieved evidence: a "novel" verdict means no anticipating work was *found*.
 

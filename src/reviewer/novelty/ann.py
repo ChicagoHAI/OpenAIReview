@@ -19,7 +19,9 @@ the inner-product metric on L2-normalised vectors (== cosine).
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -149,5 +151,57 @@ def build_index(vectors: np.ndarray, backend: str = "auto",
         if idx is not None:
             return idx
     print(f"  Warning: ANN backend '{backend}' not installed "
-          "(pip install 'openaireview[novelty]'); using exact search.", file=sys.stderr)
+          "(pip install 'openaireview[novelty-ann]' or faiss-cpu); using exact search.", file=sys.stderr)
     return ExactIndex(vectors)
+
+
+def cached_index(vectors: np.ndarray, backend: str, exact_threshold: int, path: Path) -> VectorIndex:
+    """Reuse a native ANN graph only for the caller's identical snapshot.
+
+    Exact search needs no serialized index. Native graphs are local cache
+    files, not pickle objects. A missing/corrupt/incompatible graph is rebuilt.
+    """
+    if backend == "exact" or (backend == "auto" and len(vectors) < exact_threshold):
+        return ExactIndex(vectors)
+    path.mkdir(parents=True, exist_ok=True)
+    options = ("faiss", "hnswlib") if backend in ("auto", "hnsw") else (backend,)
+    for option in options:
+        try:
+            file = path / (option + ".index")
+            if not file.is_file():
+                continue
+            if option == "faiss":
+                import faiss
+                obj = FaissHNSWIndex.__new__(FaissHNSWIndex)
+                obj._index = faiss.read_index(str(file))
+                if obj._index.ntotal != len(vectors) or obj._index.d != vectors.shape[1]:
+                    raise ValueError("cached index dimensions changed")
+            elif option == "hnswlib":
+                import hnswlib
+                obj = HNSWLibIndex.__new__(HNSWLibIndex)
+                obj._index = hnswlib.Index(space="ip", dim=vectors.shape[1])
+                obj._index.load_index(str(file), max_elements=max(len(vectors), 1))
+                if obj._index.get_current_count() != len(vectors):
+                    raise ValueError("cached index size changed")
+            else:
+                continue
+            obj._n, obj.ef_search = len(vectors), 128
+            return obj
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+            continue
+    obj = build_index(vectors, backend=backend, exact_threshold=exact_threshold)
+    if obj.backend in ("faiss", "hnswlib"):
+        file = path / (obj.backend + ".index")
+        tmp = file.with_suffix(".tmp")
+        try:
+            if obj.backend == "faiss":
+                import faiss
+                faiss.write_index(obj._index, str(tmp))
+            else:
+                obj._index.save_index(str(tmp))
+            os.replace(tmp, file)
+        except (OSError, RuntimeError):
+            pass  # index caching is optional
+        finally:
+            tmp.unlink(missing_ok=True)
+    return obj

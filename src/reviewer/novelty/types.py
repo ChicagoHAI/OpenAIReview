@@ -40,6 +40,12 @@ class CandidatePaper:
     arxiv_id: str = ""
     doi: str = ""
     full_text: str = ""    # filled only when --full-text fetches it
+    # Evidence provenance: published/year describe the selected abstract, not
+    # the oldest date of any version of the work.
+    first_published: str = ""
+    arxiv_version: str = ""  # exact version id, only if tied to this record's text
+    full_text_version: str = ""
+    full_text_published: str = ""
 
     def to_dict(self, include_text: bool = False) -> dict:
         d = asdict(self)
@@ -85,6 +91,7 @@ class ClaimAssessment:
     explanation: str = ""
     key_difference: str = ""
     evidence_chunk_id: str | None = None
+    judge_error: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -96,6 +103,7 @@ class ClaimAssessment:
             "explanation": self.explanation,
             "key_difference": self.key_difference,
             "evidence_chunk_id": self.evidence_chunk_id,
+            "judge_error": self.judge_error,
             "hits": [h.to_dict() for h in self.hits],
         }
 
@@ -111,6 +119,8 @@ class NoveltyReport:
     novelty_score: float | None = None
     score_basis: str = ""
     config: dict = field(default_factory=dict)
+    extracted_claims: int = 0
+    judged_claims: int = 0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
 
@@ -120,6 +130,8 @@ class NoveltyReport:
             "title": self.title,
             "novelty_score": None if self.novelty_score is None else round(self.novelty_score, 3),
             "score_basis": self.score_basis,
+            "extracted_claims": self.extracted_claims,
+            "judged_claims": self.judged_claims,
             "queries": self.queries,
             "related_papers": self.related_papers,
             "claims": [c.to_dict() for c in self.claims],
